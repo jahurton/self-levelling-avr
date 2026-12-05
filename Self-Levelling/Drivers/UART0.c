@@ -1,5 +1,5 @@
 /*
- * UART.c
+ * UART0.c
  *
  * Created: 05/12/2026 17:59:43
  *  Author: JAHurton
@@ -9,7 +9,7 @@
 #define F_CPU 16000000UL
 #endif
 
-#include "uart0.h"
+#include "UART0.h"
 #include <avr/io.h>
 
 /* Initialize USART0 at the requested baud rate (e.g., 115200) */

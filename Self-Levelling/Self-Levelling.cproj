@@ -120,6 +120,12 @@
     </ToolchainSettings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="Drivers\GPIO.c">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\GPIO.h">
+      <SubType>compile</SubType>
+    </Compile>
     <Compile Include="Drivers\UART0.c">
       <SubType>compile</SubType>
     </Compile>

@@ -9,18 +9,26 @@
 
 #include <avr/io.h>
 #include <util/delay.h>
-#include "drivers/uart0.h"
+#include "drivers/UART0.h"
+#include "drivers/GPIO.h"
 
 int main(void) {
-	/* Start serial link at 115200 baud */
-	uart0_init(115200);
+	/* Start serial link at 57600 baud */
+	uart0_init(57600);
 
 	/* Print column headers once at startup for easy CSV plotting */
 	uart0_puts("sample,pitch_mdeg,roll_mdeg,pwm_pitch_us,pwm_roll_us\r\n");
 
 	int32_t sample = 0;
+	uint8_t led_ticks = 0;
 
 	while (1) {
+		/* DEBUG: Toggle LED0 every 500 ms (5 * 100 ms loop ticks) */
+		led_ticks++;
+		if (led_ticks >= 5) {
+			led_ticks = 0;
+			led0_toggle();
+		}
 		/* Placeholder values until IMU and servo drivers are wired into the loop */
 		int32_t mock_pitch_mdeg = 0;
 		int32_t mock_roll_mdeg  = 0;
