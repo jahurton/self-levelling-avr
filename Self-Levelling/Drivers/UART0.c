@@ -83,9 +83,9 @@ void UART_put_int32(int32_t val) {
 }
 
 /* Return true if at least one unread byte has arrived in the RX buffer */
-bool UART_available(void) {
+uint8_t UART_available(void) {
 	/* RXC0 is set by hardware when unread data is sitting in the receive FIFO */
-	return (UCSR0A & (1 << RXC0)) != 0;
+	return (UCSR0A & (1 << RXC0)) != 0 ? 1 : 0;
 }
 
 /* Read and return the next received byte (blocks until a byte arrives) */

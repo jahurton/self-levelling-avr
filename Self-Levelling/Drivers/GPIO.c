@@ -25,3 +25,20 @@ void led0_init(void) {
 void led0_toggle(void) {
 	PINB = (1 << PB5);
 }
+
+// SWITCHES
+
+volatile uint8_t sw0_press_pending = 0U;
+
+void sw0_init(void) {
+	/* Configure PB7 as input with internal pull-up (SW0 is active-low) */
+	DDRB &= ~(1 << PB7);
+	PORTB |= (1 << PB7);
+
+	/* Enable Pin Change Interrupt 0 (covers PCINT7..0, including PB7) */
+	PCICR |= (1 << PCIE0);
+	PCMSK0 |= (1 << PCINT7);
+}
+
+
+

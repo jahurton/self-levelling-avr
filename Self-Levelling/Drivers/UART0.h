@@ -10,7 +10,6 @@
 #define UART0_H
 
 #include <stdint.h>
-#include <stdbool.h>
 
 /* Initialize USART0 at the requested baud rate (e.g., 115200) */
 void UART_init(uint32_t baud);
@@ -25,7 +24,7 @@ void UART_puts(const char *str);
 void UART_put_int32(int32_t val);
 
 /* Return true if at least one unread byte has arrived in the RX buffer */
-bool UART_available(void);
+uint8_t UART_available(void);
 
 /* Read and return the next received byte (blocks until a byte arrives) */
 char UART_getc(void);

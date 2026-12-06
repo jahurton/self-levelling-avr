@@ -14,9 +14,9 @@ GPIO.h
 // SERVOS
 
 /* Safe pulse-width bounds in microseconds (adjust after checking mechanical limits) */
-#define SERVO_MIN_US 1000U
+#define SERVO_MIN_US 600U
 #define SERVO_MID_US 1500U
-#define SERVO_MAX_US 2000U
+#define SERVO_MAX_US 2200U
 
 /* Initialize Timer1 for 50 Hz PWM on OC1A (PB1) and OC1B (PB2) */
 void servo_pwm_init(void);
@@ -46,5 +46,10 @@ void led0_init(void);
 
 /* Toggle the state of PB5 (LED0) */
 void led0_toggle(void);
+
+// SWITCHES
+
+void sw0_init(void);
+volatile uint8_t sw0_press_pending;
 
 #endif /* GPIO_H */
