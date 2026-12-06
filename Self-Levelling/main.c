@@ -16,38 +16,45 @@ int main(void) {
 	/* Start serial link at 57600 baud */
 	uart0_init(57600);
 
-	/* Print column headers once at startup for easy CSV plotting */
-	uart0_puts("sample,pitch_mdeg,roll_mdeg,pwm_pitch_us,pwm_roll_us\r\n");
 
-	int32_t sample = 0;
-	uint8_t led_ticks = 0;
+	led0_init();
+	servo_pwm_init();
+
+	/* Test normal values plus out-of-range values to verify clamping */
+	const uint16_t test_us[] = { 1500U, 1100U, 1900U, 500U, 2600U };
+	const uint8_t count = 5;
+	uint8_t idx = 0;
+	uint8_t piro_tog = 0;
+	
+	servo_pi_stop();
+	servo_ro_stop();
+
+	uart0_puts("PWM register & clamp check (no servo)\r\n");
 
 	while (1) {
-		/* DEBUG: Toggle LED0 every 500 ms (5 * 100 ms loop ticks) */
-		led_ticks++;
-		if (led_ticks >= 5) {
-			led_ticks = 0;
-			led0_toggle();
+		uint16_t req = test_us[idx];
+		if (piro_tog) servo_pi_set_us(req);
+		else servo_ro_set_us(req);
+		
+		/* Read back OCR1A to verify the actual hardware register value */
+		uart0_puts("req_us=");
+		uart0_put_int32(req);
+		uart0_puts(" OCR1A=");
+		uart0_put_int32(OCR1A);
+		uart0_puts(" (~us=");
+		uart0_put_int32((uint16_t)(OCR1A / 2U));
+		uart0_puts(")\r\n");
+
+		led0_toggle();
+		_delay_ms(1000);
+
+		idx++;
+		if (idx >= count) {
+			idx = 0;
+			servo_pi_stop();
+			servo_ro_stop();
+			piro_tog ^= 1;
+				
 		}
-		/* Placeholder values until IMU and servo drivers are wired into the loop */
-		int32_t mock_pitch_mdeg = 0;
-		int32_t mock_roll_mdeg  = 0;
-		int32_t pwm_pitch_us    = 1500;
-		int32_t pwm_roll_us     = 1500;
-
-		/* Output one comma-separated telemetry row per cycle */
-		uart0_put_int32(sample++);
-		uart0_putc(',');
-		uart0_put_int32(mock_pitch_mdeg);
-		uart0_putc(',');
-		uart0_put_int32(mock_roll_mdeg);
-		uart0_putc(',');
-		uart0_put_int32(pwm_pitch_us);
-		uart0_putc(',');
-		uart0_put_int32(pwm_roll_us);
-		uart0_puts("\r\n");
-
-		/* Pace loop at ~10 Hz for initial serial verification */
-		_delay_ms(100);
 	}
 }
