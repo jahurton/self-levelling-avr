@@ -13,7 +13,7 @@
 #include <avr/io.h>
 
 /* Initialize USART0 at the requested baud rate (e.g., 115200) */
-void uart0_init(uint32_t baud) {
+void UART_init(uint32_t baud) {
 	/* Calculate baud-rate prescaler for 2x asynchronous mode (divisor = 8 instead of 16) */
 	uint16_t ubrr = (uint16_t)((F_CPU / (8UL * baud)) - 1UL);
 
@@ -32,7 +32,7 @@ void uart0_init(uint32_t baud) {
 }
 
 /* Send a single character over UART0 (blocks until TX buffer is free) */
-void uart0_putc(char c) {
+void UART_putc(char c) {
 	/* Wait until UDRE0 is set, meaning UDR0 can accept a new byte to transmit */
 	while (!(UCSR0A & (1 << UDRE0))) {
 		/* Busy-wait for empty transmit buffer */
@@ -43,20 +43,20 @@ void uart0_putc(char c) {
 }
 
 /* Send a null-terminated text string over UART0 */
-void uart0_puts(const char *str) {
+void UART_puts(const char *str) {
 	/* Walk through characters until the null terminator '\0' */
 	while (*str) {
-		uart0_putc(*str++);
+		UART_putc(*str++);
 	}
 }
 
 /* Convert a signed 32-bit integer to decimal text and send it over UART0 */
-void uart0_put_int32(int32_t val) {
+void UART_put_int32(int32_t val) {
 	char buf[12];  /* Enough space for '-' + up to 10 digits + safety margin */
 	uint8_t i = 0;
 
 	if (val < 0) {
-		uart0_putc('-');
+		UART_putc('-');
 		/* Convert magnitude to unsigned safely (handles -2147483648 without overflow) */
 		uint32_t uval = (uint32_t)(-(val + 1)) + 1U;
 
@@ -78,20 +78,20 @@ void uart0_put_int32(int32_t val) {
 
 	/* Print digits back in ltr order */
 	while (i > 0) {
-		uart0_putc(buf[--i]);
+		UART_putc(buf[--i]);
 	}
 }
 
 /* Return true if at least one unread byte has arrived in the RX buffer */
-bool uart0_available(void) {
+bool UART_available(void) {
 	/* RXC0 is set by hardware when unread data is sitting in the receive FIFO */
 	return (UCSR0A & (1 << RXC0)) != 0;
 }
 
 /* Read and return the next received byte (blocks until a byte arrives) */
-char uart0_getc(void) {
+char UART_getc(void) {
 	/* Wait until a byte arrives over RXD0 (PD0) */
-	while (!uart0_available()) {
+	while (!UART_available()) {
 		/* Busy-wait for incoming byte */
 	}
 

@@ -13,23 +13,31 @@ GPIO.h
 
 // SERVOS
 
-/* Safe pulse-width bounds in microseconds (TODO: Test) */
-#define SERVO_MIN_US 1200U
+/* Safe pulse-width bounds in microseconds (adjust after checking mechanical limits) */
+#define SERVO_MIN_US 1000U
 #define SERVO_MID_US 1500U
-#define SERVO_MAX_US 1800U
+#define SERVO_MAX_US 2000U
 
 /* Initialize Timer1 for 50 Hz PWM on OC1A (PB1) and OC1B (PB2) */
 void servo_pwm_init(void);
 
-/* Set pulse width in microseconds (PB1, Pitch servo) */
-void servo_pi_set_us(uint16_t pulse_us);
+/* Set pulse width immediately (clamped to SERVO_MIN_US..SERVO_MAX_US) */
+void servo_a_set_us(uint16_t pulse_us);
+void servo_b_set_us(uint16_t pulse_us);
 
-/* Set pulse width in microseconds (PB2, Roll servo) */
-void servo_ro_set_us(uint16_t pulse_us);
+/* Read back current commanded pulse width in microseconds */
+uint16_t servo_a_get_us(void);
+uint16_t servo_b_get_us(void);
 
-/* Stop PWM output */
-void servo_pi_stop(void);
-void servo_ro_stop(void);
+/* Step Channel A toward target_us by at most max_step_us; returns true when reached */
+uint8_t servo_a_step_toward(uint16_t target_us, uint16_t max_step_us);
+
+/* Step Channel B toward target_us by at most max_step_us; returns true when reached */
+uint8_t servo_b_step_toward(uint16_t target_us, uint16_t max_step_us);
+
+/* Disconnect PWM output on a channel so the servo stops receiving pulses */
+void servo_a_stop(void);
+void servo_b_stop(void);
 
 // LEDS
 

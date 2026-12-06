@@ -13,48 +13,48 @@
 #include "drivers/GPIO.h"
 
 int main(void) {
-	/* Start serial link at 57600 baud */
-	uart0_init(57600);
-
-
+	UART_init(57600);
 	led0_init();
 	servo_pwm_init();
 
-	/* Test normal values plus out-of-range values to verify clamping */
-	const uint16_t test_us[] = { 1500U, 1100U, 1900U, 500U, 2600U };
-	const uint8_t count = 5;
-	uint8_t idx = 0;
-	uint8_t piro_tog = 0;
-	
-	servo_pi_stop();
-	servo_ro_stop();
+	const uint16_t targets_us[] = { 1800U, 1200U, 1500U };
+	const uint8_t num_targets = sizeof(targets_us) / sizeof(targets_us[0]);
+	uint8_t target_idx = 0;
 
-	uart0_puts("PWM register & clamp check (no servo)\r\n");
+	/* 20 ms tick, 10 us per tick -> 500 us/s slew rate */
+	const uint16_t step_us = 10U;
+	uint16_t ms_since_led = 0U;
+	uint16_t ms_since_uart = 0U;
+
+	UART_puts("Speed ramp test started\r\n");
 
 	while (1) {
-		uint16_t req = test_us[idx];
-		if (piro_tog) servo_pi_set_us(req);
-		else servo_ro_set_us(req);
-		
-		/* Read back OCR1A to verify the actual hardware register value */
-		uart0_puts("req_us=");
-		uart0_put_int32(req);
-		uart0_puts(" OCR1A=");
-		uart0_put_int32(OCR1A);
-		uart0_puts(" (~us=");
-		uart0_put_int32((uint16_t)(OCR1A / 2U));
-		uart0_puts(")\r\n");
+		bool reached = servo_a_step_toward(targets_us[target_idx], step_us);
+		if (reached) {
+			target_idx++;
+			if (target_idx >= num_targets) {
+				target_idx = 0;
+			}
+		}
 
-		led0_toggle();
-		_delay_ms(1000);
+		_delay_ms(20);
+		ms_since_led += 20U;
+		ms_since_uart += 20U;
 
-		idx++;
-		if (idx >= count) {
-			idx = 0;
-			servo_pi_stop();
-			servo_ro_stop();
-			piro_tog ^= 1;
-				
+		if (ms_since_led >= 500U) {
+			led0_toggle();
+			ms_since_led = 0U;
+		}
+
+		if (ms_since_uart >= 100U) {
+			UART_puts("target=");
+			UART_put_int32(targets_us[target_idx]);
+			UART_puts(" cur_us=");
+			UART_put_int32(servo_a_get_us());
+			UART_puts(" OCR1A=");
+			UART_put_int32(OCR1A);
+			UART_puts("\r\n");
+			ms_since_uart = 0U;
 		}
 	}
 }
