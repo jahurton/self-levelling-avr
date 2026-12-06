@@ -11,10 +11,18 @@ GPIO.h
 
 #include <stdint.h>
 
+// I2C
+
+void i2c0_init_100k(void);
+uint8_t i2c0_read_reg(uint8_t dev_addr_7bit, uint8_t reg_addr, uint8_t *data);
+uint8_t i2c0_write_reg(uint8_t dev_addr_7bit, uint8_t reg_addr, uint8_t data);
+/* Burst read */
+uint8_t i2c0_read_bytes(uint8_t dev_addr_7bit, uint8_t start_reg, uint8_t *buf, uint8_t len);
+
 // SERVOS
 
-/* Safe pulse-width bounds in microseconds (adjust after checking mechanical limits) */
-#define SERVO_MIN_US 600U
+/* Safe pulse-width bounds in microseconds (adjusted after checking mechanical limits) */
+#define SERVO_MIN_US 650U
 #define SERVO_MID_US 1500U
 #define SERVO_MAX_US 2200U
 
@@ -38,6 +46,9 @@ uint8_t servo_b_step_toward(uint16_t target_us, uint16_t max_step_us);
 /* Disconnect PWM output on a channel so the servo stops receiving pulses */
 void servo_a_stop(void);
 void servo_b_stop(void);
+
+// Servo test (no longer needed?)
+int ServoTest(void);
 
 // LEDS
 

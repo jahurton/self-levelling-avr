@@ -5,12 +5,12 @@
  *  Author: JAHurton
  */ 
 
-#include "GPIO.h"
-#include <avr/io.h>
-
 #ifndef F_CPU
 #define F_CPU 16000000UL
 #endif
+
+#include "GPIO.h"
+#include <avr/io.h>
 
 // LEDS
 

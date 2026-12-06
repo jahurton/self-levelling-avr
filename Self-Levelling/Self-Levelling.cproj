@@ -120,6 +120,12 @@
     </ToolchainSettings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="Drivers\I2C.c">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="ServoTest.c">
+      <SubType>compile</SubType>
+    </Compile>
     <Compile Include="Drivers\GPIO.c">
       <SubType>compile</SubType>
     </Compile>

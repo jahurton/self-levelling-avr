@@ -5,7 +5,9 @@
  * Author : JAHurton
  */ 
 
+#ifndef F_CPU
 #define F_CPU 16000000UL
+#endif
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
@@ -15,219 +17,70 @@
 #include "drivers/GPIO.h"
 #include "drivers/UART0.h"
 
-#define PROBE_START_US 1500U
-#define PROBE_MIN_US   600U
-#define PROBE_MAX_US   2200U
-#define PROBE_STEP_US  1U      /* 5 us per 20 ms tick = 250 us/s (gentle probe rate) */
+#define MPU6050_ADDR         0x68U
+#define MPU6050_REG_WHO_AM_I   0x75U
+#define MPU6050_REG_PWR_MGMT_1 0x6BU
+#define MPU6050_REG_ACCEL_XOUT_H 0x3BU
 
-typedef enum {
-	STATE_IDLE = 0,
-	STATE_TEST_A_MIN,
-	STATE_TEST_A_MAX,
-	STATE_TEST_B_MIN,
-	STATE_TEST_B_MAX,
-	STATE_RESET
-} system_state_t;
+typedef struct {
+	int16_t ax;
+	int16_t ay;
+	int16_t az;
+	int16_t gx;
+	int16_t gy;
+	int16_t gz;
+} mpu6050_raw_t;
 
-ISR(PCINT0_vect) {
-	if (!(PINB & (1 << PB7))) {
-		sw0_press_pending = 1U;
+static uint8_t mpu6050_read_raw(mpu6050_raw_t *out) {
+	uint8_t raw[14];
+	if (!i2c0_read_bytes(MPU6050_ADDR, MPU6050_REG_ACCEL_XOUT_H, raw, 14U)) {
+		return 0U;
 	}
+
+	out->ax = (int16_t)(((uint16_t)raw[0] << 8) | raw[1]);
+	out->ay = (int16_t)(((uint16_t)raw[2] << 8) | raw[3]);
+	out->az = (int16_t)(((uint16_t)raw[4] << 8) | raw[5]);
+	/* raw[6..7] is temperature */
+	out->gx = (int16_t)(((uint16_t)raw[8]  << 8) | raw[9]);
+	out->gy = (int16_t)(((uint16_t)raw[10] << 8) | raw[11]);
+	out->gz = (int16_t)(((uint16_t)raw[12] << 8) | raw[13]);
+	return 1U;
 }
 
-static void led0_set(uint8_t on) {
-	if (on) {
-		PORTB |= (1 << PB5);
-		} else {
-		PORTB &= ~(1 << PB5);
-	}
+static void send_int16_le(int16_t v) {
+	uint16_t u = (uint16_t)v;
+	UART_putc((char)(u & 0xFFU));
+	UART_putc((char)((u >> 8) & 0xFFU));
 }
 
-static void send_calibration_report(
-uint16_t a_min_us,
-uint16_t a_max_us,
-uint16_t b_min_us,
-uint16_t b_max_us
-) {
-	UART_puts("\r\n=== SERVO ENDPOINT REPORT ===\r\n");
-	UART_puts("A_MIN_US=");
-	UART_put_int32((int32_t)a_min_us);
-	UART_puts(" A_MAX_US=");
-	UART_put_int32((int32_t)a_max_us);
-	UART_puts(" | B_MIN_US=");
-	UART_put_int32((int32_t)b_min_us);
-	UART_puts(" B_MAX_US=");
-	UART_put_int32((int32_t)b_max_us);
-	UART_puts("\r\nResetting via WDT...\r\n");
+static void send_mpu6050_frame(const mpu6050_raw_t *d) {
+	UART_putc((char)0x03U); /* Start byte */
+	send_int16_le(d->ax);
+	send_int16_le(d->ay);
+	send_int16_le(d->az);
+	send_int16_le(d->gx);
+	send_int16_le(d->gy);
+	send_int16_le(d->gz);
+	UART_putc((char)0xFCU); /* End byte (~0x03 = 0xFC) */
 }
 
 int main(void) {
-	MCUSR &= ~(1 << WDRF);
-	wdt_disable();
+	mpu6050_raw_t imu;
 
 	UART_init(57600);
-	led0_init();
-	servo_pwm_init();
-	sw0_init();
+	i2c0_init_100k();
 
-	servo_a_stop();
-	servo_b_stop();
-	led0_set(0U);
-
-	sei();
-
-	system_state_t state = STATE_IDLE;
-	uint8_t motor_a_active = 0U;
-	uint8_t motor_b_active = 0U;
-
-	uint16_t a_min_us = PROBE_START_US;
-	uint16_t a_max_us = PROBE_START_US;
-	uint16_t b_min_us = PROBE_START_US;
-	uint16_t b_max_us = PROBE_START_US;
-
-	uint16_t debounce_ms = 0U;
-	uint16_t log_ms = 0U;
-
-	UART_puts("IDLE: Motors OFF. Press SW0 to begin TEST_A_MIN (1500 -> 600us).\r\n");
+	/* Wake MPU-6050 from sleep (clear SLEEP bit, select X-gyro PLL clock) */
+	if (!i2c0_write_reg(MPU6050_ADDR, MPU6050_REG_PWR_MGMT_1, 0x01U)) {
+		UART_puts("Failed to wake MPU6050\r\n");
+	}
 
 	while (1) {
-		if (debounce_ms >= 20U) {
-			debounce_ms -= 20U;
+		if (mpu6050_read_raw(&imu)) {
+			send_mpu6050_frame(&imu);
 			} else {
-			debounce_ms = 0U;
+			UART_puts("MPU6050 burst read failed\r\n");
 		}
-
-		uint8_t pressed = 0U;
-		if (sw0_press_pending) {
-			cli();
-			sw0_press_pending = 0U;
-			sei();
-
-			if (debounce_ms == 0U) {
-				debounce_ms = 200U;
-				pressed = 1U;
-			}
-		}
-
-		if (pressed) {
-			if (state == STATE_IDLE) {
-				servo_b_stop();
-				motor_b_active = 0U;
-				motor_a_active = 1U;
-				servo_a_set_us(PROBE_START_US);
-				state = STATE_TEST_A_MIN;
-				UART_puts("TEST_A_MIN: stepping A toward 600us. Press SW0 on slip/grind.\r\n");
-				} else if (state == STATE_TEST_A_MIN) {
-				a_min_us = servo_a_get_us();
-				servo_a_stop();
-				motor_a_active = 0U;
-				servo_a_set_us(PROBE_START_US);
-				motor_a_active = 1U;
-				state = STATE_TEST_A_MAX;
-				UART_puts("Recorded A_MIN_US=");
-				UART_put_int32((int32_t)a_min_us);
-				UART_puts(". Starting TEST_A_MAX (1500 -> 2200us).\r\n");
-				} else if (state == STATE_TEST_A_MAX) {
-				a_max_us = servo_a_get_us();
-				servo_a_stop();
-				motor_a_active = 0U;
-				servo_b_set_us(PROBE_START_US);
-				motor_b_active = 1U;
-				state = STATE_TEST_B_MIN;
-				UART_puts("Recorded A_MAX_US=");
-				UART_put_int32((int32_t)a_max_us);
-				UART_puts(". Starting TEST_B_MIN (1500 -> 600us).\r\n");
-				} else if (state == STATE_TEST_B_MIN) {
-				b_min_us = servo_b_get_us();
-				servo_b_stop();
-				motor_b_active = 0U;
-				servo_b_set_us(PROBE_START_US);
-				motor_b_active = 1U;
-				state = STATE_TEST_B_MAX;
-				UART_puts("Recorded B_MIN_US=");
-				UART_put_int32((int32_t)b_min_us);
-				UART_puts(". Starting TEST_B_MAX (1500 -> 2200us).\r\n");
-				} else if (state == STATE_TEST_B_MAX) {
-				b_max_us = servo_b_get_us();
-				servo_b_stop();
-				motor_b_active = 0U;
-				state = STATE_RESET;
-				UART_puts("Recorded B_MAX_US=");
-				UART_put_int32((int32_t)b_max_us);
-				UART_puts(".\r\n");
-			}
-		}
-
-		if (state == STATE_TEST_A_MIN) {
-			if (servo_a_step_toward(PROBE_MIN_US, PROBE_STEP_US)) {
-				a_min_us = servo_a_get_us();
-				servo_a_stop();
-				motor_a_active = 0U;
-				servo_a_set_us(PROBE_START_US);
-				motor_a_active = 1U;
-				state = STATE_TEST_A_MAX;
-				UART_puts("Hit 600us floor without press; A_MIN_US=600. Starting TEST_A_MAX.\r\n");
-			}
-			} else if (state == STATE_TEST_A_MAX) {
-			if (servo_a_step_toward(PROBE_MAX_US, PROBE_STEP_US)) {
-				a_max_us = servo_a_get_us();
-				servo_a_stop();
-				motor_a_active = 0U;
-				servo_b_set_us(PROBE_START_US);
-				motor_b_active = 1U;
-				state = STATE_TEST_B_MIN;
-				UART_puts("Hit 2200us ceiling without press; A_MAX_US=2200. Starting TEST_B_MIN.\r\n");
-			}
-			} else if (state == STATE_TEST_B_MIN) {
-			if (servo_b_step_toward(PROBE_MIN_US, PROBE_STEP_US)) {
-				b_min_us = servo_b_get_us();
-				servo_b_stop();
-				motor_b_active = 0U;
-				servo_b_set_us(PROBE_START_US);
-				motor_b_active = 1U;
-				state = STATE_TEST_B_MAX;
-				UART_puts("Hit 600us floor without press; B_MIN_US=600. Starting TEST_B_MAX.\r\n");
-			}
-			} else if (state == STATE_TEST_B_MAX) {
-			if (servo_b_step_toward(PROBE_MAX_US, PROBE_STEP_US)) {
-				b_max_us = servo_b_get_us();
-				servo_b_stop();
-				motor_b_active = 0U;
-				state = STATE_RESET;
-				UART_puts("Hit 2200us ceiling without press; B_MAX_US=2200.\r\n");
-			}
-			} else if (state == STATE_RESET) {
-			servo_a_stop();
-			servo_b_stop();
-			motor_a_active = 0U;
-			motor_b_active = 0U;
-			led0_set(0U);
-
-			send_calibration_report(a_min_us, a_max_us, b_min_us, b_max_us);
-			_delay_ms(50);
-
-			wdt_enable(WDTO_15MS);
-			while (1) {
-				/* Wait for Watchdog reset */
-			}
-		}
-
-		led0_set((motor_a_active || motor_b_active) ? 1U : 0U);
-
-		log_ms += 20U;
-		if (log_ms >= 2000U) {
-			log_ms = 0U;
-			if (state == STATE_TEST_A_MIN || state == STATE_TEST_A_MAX) {
-				UART_puts("A_us=");
-				UART_put_int32((int32_t)servo_a_get_us());
-				UART_puts("\r\n");
-				} else if (state == STATE_TEST_B_MIN || state == STATE_TEST_B_MAX) {
-				UART_puts("B_us=");
-				UART_put_int32((int32_t)servo_b_get_us());
-				UART_puts("\r\n");
-			}
-		}
-
-		_delay_ms(20);
+		_delay_ms(100);
 	}
 }
