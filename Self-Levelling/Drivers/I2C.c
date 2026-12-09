@@ -3,6 +3,9 @@
  *
  * Created: 06/12/2026 23:13:48
  *  Author: JAHurton
+ *
+ *  Sensor Pinout: INT AD0 XCL XDA SDA SCL GND VCC
+ *				   WHT	           GRN BLU BLK RED
  */ 
 
 #ifndef F_CPU

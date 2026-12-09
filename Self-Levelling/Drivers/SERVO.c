@@ -11,6 +11,7 @@
 
 #include "GPIO.h"
 #include <avr/io.h>
+#include <util/delay.h>
 
 /* Track current commanded pulse widths in microseconds */
 static uint16_t current_a_us = SERVO_MID_US;
@@ -61,13 +62,16 @@ void servo_pwm_init(void) {
 	ICR1 = 39999U;
 
 	/* Initialize both channels at neutral center */
-	current_a_us = clamp_us(SERVO_MID_US);
-	servo_a_stop();
-	current_b_us = clamp_us(SERVO_MID_US);
-	servo_b_stop();
 
+	current_a_us = clamp_us(SERVO_MID_US);
 	OCR1A = us_to_ticks(current_a_us);
+	_delay_ms(200);
+	servo_a_stop();
+	
+	current_b_us = clamp_us(SERVO_MID_US);
 	OCR1B = us_to_ticks(current_b_us);
+	_delay_ms(200);
+	servo_b_stop();
 }
 
 void servo_a_set_us(uint16_t pulse_us) {

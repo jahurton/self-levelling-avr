@@ -98,3 +98,18 @@ char UART_getc(void) {
 	/* Reading UDR0 pops the received byte from the hardware buffer */
 	return (char)UDR0;
 }
+
+void send_int16_le(int16_t v) {
+	uint16_t u = (uint16_t)v;
+	UART_putc((char)(u & 0xFFU));
+	UART_putc((char)((u >> 8) & 0xFFU));
+}
+
+void send_tilt_frame(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg) {
+	UART_putc((char)0x03U);
+	send_int16_le(x_cdeg);
+	send_int16_le(y_cdeg);
+	send_int16_le(z_cdeg);
+	UART_putc((char)system_status);
+	UART_putc((char)0xFCU);
+}

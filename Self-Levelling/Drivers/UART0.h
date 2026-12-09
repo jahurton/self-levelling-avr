@@ -11,7 +11,19 @@
 
 #include <stdint.h>
 
-/* Initialize USART0 at the requested baud rate (e.g., 115200) */
+/*
+typedef enum {
+	STATUS_INITIALIZING = 0,
+	STATUS_IDLE = 1,
+	STATUS_RUNNING = 2,
+	STATUS_STOP_USER = 3,
+	STATUS_STOP_FAULT = 4
+} system_status_t;
+system_status_t system_status;
+*/
+int system_status;
+
+/* Initialize USART0 at the requested baud rate (e.g., 57600) */
 void UART_init(uint32_t baud);
 
 /* Send a single character over UART0 (blocks until TX buffer is free) */
@@ -28,5 +40,9 @@ uint8_t UART_available(void);
 
 /* Read and return the next received byte (blocks until a byte arrives) */
 char UART_getc(void);
+
+void send_int16_le(int16_t v);
+
+void send_tilt_frame(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg);
 
 #endif /* UART0_H */
