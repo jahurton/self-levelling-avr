@@ -13,9 +13,16 @@
 #endif
 
 #include "GPIO.h"
+#include <util/delay.h>
 #include <avr/io.h>
 
 #define I2C_TIMEOUT_LOOPS 20000U
+
+void mpu6050_configure(void) {
+	i2c0_write_reg(MPU6050_ADDR, MPU6050_REG_PWR_MGMT_1, 0x01U); /* Wake, X-gyro PLL */
+	i2c0_write_reg(MPU6050_ADDR, 0x1AU, 0x04U);                  /* ~21 Hz DLPF */
+	i2c0_write_reg(MPU6050_ADDR, 0x19U, 9U);                     /* 100 Hz sample rate */
+}
 
 static uint8_t twi_wait_twint(void) {
     uint16_t guard = I2C_TIMEOUT_LOOPS;
@@ -118,7 +125,45 @@ uint8_t i2c0_read_bytes(uint8_t dev_addr_7bit, uint8_t start_reg, uint8_t *buf, 
 	return 1U;
 }
 
+/* Releases a stuck I2C slave (SDA held low), resets TWI0, and re-wakes MPU-6050 */
+void i2c0_recover_and_reinit_mpu(void) {
+	/* 1. Disable TWI0 hardware so we can bit-bang PC4 (SDA0) and PC5 (SCL0) */
+	TWCR0 = 0U;
 
+	/* SDA0 (PC4) as input with pull-up; SCL0 (PC5) as output driven high */
+	DDRC  &= ~(1 << PC4);
+	PORTC |=  (1 << PC4) | (1 << PC5);
+	DDRC  |=  (1 << PC5);
+	_delay_us(10);
+
+	/* 2. Toggle SCL0 up to 9 times until MPU-6050 releases SDA0 high */
+	for (uint8_t i = 0U; i < 9U; i++) {
+		if ((PINC & (1 << PC4)) != 0U) {
+			break;
+		}
+		PORTC &= ~(1 << PC5);
+		_delay_us(10);
+		PORTC |=  (1 << PC5);
+		_delay_us(10);
+	}
+
+	/* 3. Generate a clean manual STOP condition (SDA low -> high while SCL high) */
+	PORTC &= ~(1 << PC4);
+	DDRC  |=  (1 << PC4);
+	_delay_us(10);
+	PORTC |=  (1 << PC5);
+	_delay_us(10);
+	PORTC |=  (1 << PC4);
+	_delay_us(10);
+
+	/* Release pins back to inputs with pull-ups before enabling TWI0 */
+	DDRC  &= ~((1 << PC4) | (1 << PC5));
+	PORTC |=  (1 << PC4) | (1 << PC5);
+
+	/* 4. Re-enable TWI0 peripheral and restore MPU-6050 registers */
+	i2c0_init_100k();
+	mpu6050_configure();
+}
 
 void i2c0_init_100k(void) {
     /* Enable internal pull-ups on PC4 (SDA0) and PC5 (SCL0) as a baseline;
@@ -163,3 +208,4 @@ uint8_t i2c0_read_reg(uint8_t dev_addr_7bit, uint8_t reg_addr, uint8_t *data) {
     twi_stop();
     return 1U;
 }
+

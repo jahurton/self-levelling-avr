@@ -1,0 +1,352 @@
+/*
+ * MotionTest.c
+ *
+ * Created: 09/12/2026 21:23:40
+ *  Author: JAHurton
+ */ 
+
+#define MPU6050_ADDR             0x68U
+#define MPU6050_REG_PWR_MGMT_1   0x6BU
+#define MPU6050_REG_ACCEL_XOUT_H 0x3BU
+
+/* Default +-2g (16384 LSB/g) and +-250 dps (131 LSB/(deg/s)) */
+#define ACCEL_LSB_PER_G          16384.0f
+#define GYRO_LSB_PER_DPS         131.0f
+#define RAD_TO_DEG               57.2957795f
+
+/* Timer2 ~100.16 Hz tick: (155 + 1) * 1024 / 16 MHz */
+#define TICK_DT_S                0.009984f
+#define COMP_ALPHA               0.99f
+#define CAL_SAMPLES              50U
+
+/* Calibrated safe per-servo bounds (buffered away from collinear lockup) */
+#define SERVO_A_MIN_SAFE_US      950U
+#define SERVO_A_MID_SAFE_US      1475U
+#define SERVO_A_MAX_SAFE_US      2200U
+
+#define SERVO_B_MIN_SAFE_US      900U
+#define SERVO_B_MID_SAFE_US      1600U
+#define SERVO_B_MAX_SAFE_US      2200U
+
+/* Gentle slew speed & pause between waypoints */
+#define SERVO_SLEW_STEP_US       3U         /* ~300 us/s max slew rate */
+#define WAYPOINT_HOLD_TICKS      50U        /* ~0.5 s pause at each waypoint */
+
+/* Stall detection tuning */
+#define STALL_WINDOW_TICKS       35U        /* ~350 ms evaluation window */
+#define STALL_MIN_PULSE_US       25U        /* At least one servo moved >= 25 us */
+#define STALL_MIN_TILT_DEG       0.5f       /* Expected minimum tilt change in window */
+#define STALL_TRIPS_REQUIRED     2U         /* Consecutive stalled windows before cut */
+
+typedef enum {
+	TEST_IDLE = 0U,
+	TEST_RUNNING,
+	TEST_DONE,
+	TEST_STOPPED_USER,
+	TEST_STOPPED_STALL
+} test_state_t;
+
+static test_state_t state = TEST_IDLE;
+
+typedef struct {
+	uint16_t a_us;
+	uint16_t b_us;
+} waypoint_t;
+
+typedef struct {
+	int16_t ax;
+	int16_t ay;
+	int16_t az;
+	int16_t gx;
+	int16_t gy;
+	int16_t gz;
+} mpu6050_raw_t;
+
+/* Representative dual-axis sweep:
+ * 1) Level center -> single-axis checks
+ * 2) Moderate combined diagonal corners (~60% span)
+ * 3) Wider combined diagonal corners (~85% span) -> return to level */
+static const waypoint_t sweep_waypoints[] = {
+	{ SERVO_A_MID_SAFE_US, SERVO_B_MID_SAFE_US },  /* 0: Level neutral */
+
+	/* Single-axis sanity checks */
+	{ 1150U, SERVO_B_MID_SAFE_US },                /* 1: -X only */
+	{ 1850U, SERVO_B_MID_SAFE_US },                /* 2: +X only */
+	{ SERVO_A_MID_SAFE_US, 1200U },                /* 3: +Y only */
+	{ SERVO_A_MID_SAFE_US, 1950U },                /* 4: -Y only */
+	{ SERVO_A_MID_SAFE_US, SERVO_B_MID_SAFE_US },  /* 5: Center check */
+
+	/* Moderate dual-axis corners */
+	{ 1200U, 1300U },                              /* 6: Corner 1 */
+	{ 1800U, 1300U },                              /* 7: Corner 2 */
+	{ 1800U, 1900U },                              /* 8: Corner 3 */
+	{ 1200U, 1900U },                              /* 9: Corner 4 */
+
+	/* Wider dual-axis corners (still buffered inside single-axis limits) */
+	{ 1050U, 1100U },                              /* 10: Wide corner 1 */
+	{ 1950U, 1100U },                              /* 11: Wide corner 2 */
+	{ 1950U, 2050U },                              /* 12: Wide corner 3 */
+	{ 1050U, 2050U },                              /* 13: Wide corner 4 */
+
+	{ SERVO_A_MID_SAFE_US, SERVO_B_MID_SAFE_US }   /* 14: Return to level */
+};
+
+#define NUM_WAYPOINTS (sizeof(sweep_waypoints) / sizeof(sweep_waypoints[0]))
+
+static volatile uint8_t tick;
+ISR(TIMER2_COMPA_vect) { tick = 1U; }
+
+static void tick_init(void) {
+	TCCR2A = (1 << WGM21);                              // CTC mode
+	TCCR2B = (1 << CS22) | (1 << CS21) | (1 << CS20);   // clk/1024 = 15625 Hz
+	OCR2A  = 155;                                       // 156 counts -> 100.16 Hz
+	TIMSK2 = (1 << OCIE2A);
+}
+
+
+/* Returns 1 once per debounced button press */
+static uint8_t sw0_pressed_event(void) {
+	static uint8_t stable_state = 1U;
+	static uint8_t bounce_cnt = 0U;
+
+	uint8_t raw = ((PINB & (1 << PB7)) == 0U) ? 0U : 1U;
+
+	if (raw == stable_state) {
+		bounce_cnt = 0U;
+		return 0U;
+	}
+
+	bounce_cnt++;
+	if (bounce_cnt >= 3U) {             // ~30 ms debounce at 100 Hz
+		stable_state = raw;
+		bounce_cnt = 0U;
+		if (stable_state == 0U) {
+			return 1U;
+		}
+	}
+	return 0U;
+}
+
+static uint16_t clamp_a_safe(uint16_t us) {
+	if (us < SERVO_A_MIN_SAFE_US) return SERVO_A_MIN_SAFE_US;
+	if (us > SERVO_A_MAX_SAFE_US) return SERVO_A_MAX_SAFE_US;
+	return us;
+}
+
+static uint16_t clamp_b_safe(uint16_t us) {
+	if (us < SERVO_B_MIN_SAFE_US) return SERVO_B_MIN_SAFE_US;
+	if (us > SERVO_B_MAX_SAFE_US) return SERVO_B_MAX_SAFE_US;
+	return us;
+}
+
+static uint16_t abs_diff_u16(uint16_t a, uint16_t b) {
+	return (a > b) ? (a - b) : (b - a);
+}
+
+static void send_int16_le(int16_t v) {
+	uint16_t u = (uint16_t)v;
+	UART_putc((char)(u & 0xFFU));
+	UART_putc((char)((u >> 8) & 0xFFU));
+}
+
+static void send_tilt_frame(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg) {
+	UART_putc((char)0x03U);
+	send_int16_le(x_cdeg);
+	send_int16_le(y_cdeg);
+	send_int16_le(z_cdeg);
+	send_int16_le(servo_a_get_us());
+	send_int16_le(servo_b_get_us());
+	UART_putc((char)state);
+	UART_putc((char)0xFCU);
+}
+
+static uint8_t mpu6050_read_raw(mpu6050_raw_t *out) {
+	uint8_t raw[14];
+	if (!i2c0_read_bytes(MPU6050_ADDR, MPU6050_REG_ACCEL_XOUT_H, raw, 14U)) {
+		return 0U;
+	}
+
+	out->ax = (int16_t)(((uint16_t)raw[0] << 8) | raw[1]);
+	out->ay = (-1 * (int16_t)(((uint16_t)raw[2] << 8) | raw[3]));
+	out->az = (-1 * (int16_t)(((uint16_t)raw[4] << 8) | raw[5]));
+	out->gx = (int16_t)(((uint16_t)raw[8]  << 8) | raw[9]);
+	out->gy = (-1 * (int16_t)(((uint16_t)raw[10] << 8) | raw[11]));
+	out->gz = (-1 * (int16_t)(((uint16_t)raw[12] << 8) | raw[13]));
+	return 1U;
+}
+
+static void compute_accel_rp_deg(const mpu6050_raw_t *d, float *roll_deg, float *pitch_deg) {
+	float ax = (float)d->ax / ACCEL_LSB_PER_G;
+	float ay = (float)d->ay / ACCEL_LSB_PER_G;
+	float az = (float)d->az / ACCEL_LSB_PER_G;
+
+	*roll_deg  = atan2f(ay, az) * RAD_TO_DEG;
+	*pitch_deg = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG;
+}
+
+static void cut_servos(void) {
+	servo_a_stop();
+	servo_b_stop();
+}
+
+int main(void) {
+	mpu6050_raw_t imu;
+
+	sw0_init();
+	servo_pwm_init();
+	cut_servos();               // Start idle until first SW0 press
+
+	UART_init(57600);
+	i2c0_init_100k();
+	tick_init();
+	sei();
+
+	/* Wake MPU-6050 and select X-gyro PLL */
+	i2c0_write_reg(MPU6050_ADDR, MPU6050_REG_PWR_MGMT_1, 0x01U);
+	_delay_ms(100);
+	i2c0_write_reg(MPU6050_ADDR, 0x1AU, 0x03U);  // ~44 Hz DLPF, 1 kHz internal rate
+	i2c0_write_reg(MPU6050_ADDR, 0x19U, 9U);     // 100 Hz sample rate
+
+	/* Gyro bias calibration (hold platform still during startup) */
+	int32_t sum_gx = 0, sum_gy = 0, sum_gz = 0;
+	uint8_t valid_samples = 0U;
+
+	for (uint8_t i = 0U; i < CAL_SAMPLES; i++) {
+		if (mpu6050_read_raw(&imu)) {
+			sum_gx += imu.gx;
+			sum_gy += imu.gy;
+			sum_gz += imu.gz;
+			valid_samples++;
+		}
+		_delay_ms(20);
+	}
+
+	float gx_bias = 0.0f, gy_bias = 0.0f, gz_bias = 0.0f;
+	if (valid_samples > 0U) {
+		gx_bias = (float)sum_gx / (float)valid_samples;
+		gy_bias = (float)sum_gy / (float)valid_samples;
+		gz_bias = (float)sum_gz / (float)valid_samples;
+	}
+
+	float est_x_deg = 0.0f, est_y_deg = 0.0f, est_z_deg = 0.0f;
+	if (mpu6050_read_raw(&imu)) {
+		compute_accel_rp_deg(&imu, &est_x_deg, &est_y_deg);
+	}
+
+	state = TEST_IDLE;
+	uint8_t wp_idx = 0U;
+	uint8_t holding_wp = 0U;
+	uint16_t hold_ticks = 0U;
+
+	/* Dual-axis stall detector state */
+	uint8_t win_ticks = 0U;
+	uint8_t stall_strikes = 0U;
+	uint16_t win_start_a = SERVO_A_MID_SAFE_US;
+	uint16_t win_start_b = SERVO_B_MID_SAFE_US;
+	float win_start_x = est_x_deg;
+	float win_start_y = est_y_deg;
+
+	while (1) {
+		while (!tick) { }
+		tick = 0U;
+
+		/* 1. Continuous MPU-6050 read + Data Visualizer telemetry */
+		if (mpu6050_read_raw(&imu)) {
+			float acc_roll_deg = 0.0f, acc_pitch_deg = 0.0f;
+			compute_accel_rp_deg(&imu, &acc_roll_deg, &acc_pitch_deg);
+
+			float gx_dps = ((float)imu.gx - gx_bias) / GYRO_LSB_PER_DPS;
+			float gy_dps = ((float)imu.gy - gy_bias) / GYRO_LSB_PER_DPS;
+			float gz_dps = ((float)imu.gz - gz_bias) / GYRO_LSB_PER_DPS;
+
+			est_x_deg = COMP_ALPHA * (est_x_deg + gx_dps * TICK_DT_S) + (1.0f - COMP_ALPHA) * acc_roll_deg;
+			est_y_deg = COMP_ALPHA * (est_y_deg + gy_dps * TICK_DT_S) + (1.0f - COMP_ALPHA) * acc_pitch_deg;
+			est_z_deg += gz_dps * TICK_DT_S;
+
+			send_tilt_frame(
+				(int16_t)(est_x_deg * 100.0f),
+				(int16_t)(est_y_deg * 100.0f),
+				(int16_t)(est_z_deg * 100.0f)
+			);
+		}
+
+		/* 2. SW0 press: start/restart when idle/stopped, or emergency stop while running */
+		if (sw0_pressed_event()) {
+			if (state != TEST_RUNNING) {
+				state = TEST_RUNNING;
+				wp_idx = 0U;
+				holding_wp = 0U;
+				hold_ticks = 0U;
+				win_ticks = 0U;
+				stall_strikes = 0U;
+				win_start_a = servo_a_get_us();
+				win_start_b = servo_b_get_us();
+				win_start_x = est_x_deg;
+				win_start_y = est_y_deg;
+			} else {
+				state = TEST_STOPPED_USER;
+				cut_servos();
+			}
+		}
+
+		/* 3. Execute coordinated dual-axis waypoint sweep + stall check */
+		if (state == TEST_RUNNING) {
+			uint16_t target_a = clamp_a_safe(sweep_waypoints[wp_idx].a_us);
+			uint16_t target_b = clamp_b_safe(sweep_waypoints[wp_idx].b_us);
+
+			if (!holding_wp) {
+				uint8_t a_done = servo_a_step_toward(target_a, SERVO_SLEW_STEP_US);
+				uint8_t b_done = servo_b_step_toward(target_b, SERVO_SLEW_STEP_US);
+
+				if (a_done && b_done) {
+					holding_wp = 1U;
+					hold_ticks = 0U;
+				}
+			} else {
+				hold_ticks++;
+				if (hold_ticks >= WAYPOINT_HOLD_TICKS) {
+					holding_wp = 0U;
+					wp_idx++;
+					if (wp_idx >= NUM_WAYPOINTS) {
+						cut_servos();
+						state = TEST_DONE;
+					}
+				}
+			}
+
+			/* Dual-axis stall detection */
+			if (state == TEST_RUNNING) {
+				if (win_ticks == 0U) {
+					win_start_a = servo_a_get_us();
+					win_start_b = servo_b_get_us();
+					win_start_x = est_x_deg;
+					win_start_y = est_y_deg;
+				}
+				win_ticks++;
+
+				if (win_ticks >= STALL_WINDOW_TICKS) {
+					uint16_t delta_a = abs_diff_u16(servo_a_get_us(), win_start_a);
+					uint16_t delta_b = abs_diff_u16(servo_b_get_us(), win_start_b);
+					uint16_t max_pulse_delta = (delta_a > delta_b) ? delta_a : delta_b;
+
+					float dx = fabsf(est_x_deg - win_start_x);
+					float dy = fabsf(est_y_deg - win_start_y);
+
+					if (max_pulse_delta >= STALL_MIN_PULSE_US &&
+					    dx < STALL_MIN_TILT_DEG &&
+					    dy < STALL_MIN_TILT_DEG) {
+						stall_strikes++;
+						if (stall_strikes >= STALL_TRIPS_REQUIRED) {
+							state = TEST_STOPPED_STALL;
+							cut_servos();
+						}
+					} else if (stall_strikes > 0U) {
+						stall_strikes--;
+					}
+
+					win_ticks = 0U;
+				}
+			}
+		}
+	}
+}

@@ -6,43 +6,37 @@
  */ 
 
 
-#ifndef UART0_H
-#define UART0_H
+#ifndef UART0_H_
+#define UART0_H_
 
 #include <stdint.h>
 
-/*
-typedef enum {
-	STATUS_INITIALIZING = 0,
-	STATUS_IDLE = 1,
-	STATUS_RUNNING = 2,
-	STATUS_STOP_USER = 3,
-	STATUS_STOP_FAULT = 4
-} system_status_t;
-system_status_t system_status;
-*/
-int system_status;
-
-/* Initialize USART0 at the requested baud rate (e.g., 57600) */
+/* Initializes USART0 at the specified baud rate (e.g., 57600) and enables RX IRQ */
 void UART_init(uint32_t baud);
 
-/* Send a single character over UART0 (blocks until TX buffer is free) */
+/* Blocking single-byte transmit */
 void UART_putc(char c);
 
-/* Send a null-terminated text string over UART0 */
-void UART_puts(const char *str);
+/* Sends the 14-byte Data Visualizer telemetry packet:
+ * [0x03] [X_cdeg:i16] [Y_cdeg:i16] [Z_cdeg:i16] [ServoA:u16] [ServoB:u16] [State:u8] [OpMode:i16] [0xFC] */
+void UART_send_telemetry(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg,
+                         uint16_t servo_a, uint16_t servo_b,
+                         uint8_t state, int16_t op_mode);
 
-/* Convert a signed 32-bit integer to decimal text and send it over UART0 */
-void UART_put_int32(int32_t val);
+typedef struct {
+	uint16_t kp;
+	uint16_t ki;
+	uint16_t kd;
+	uint16_t int_limit;
+	uint16_t op_mode;
+	uint16_t servo_a;
+	uint16_t servo_b;
+	uint8_t  manual_en;
+	uint8_t valid;
+} uart_cmd_t;
 
-/* Return true if at least one unread byte has arrived in the RX buffer */
-uint8_t UART_available(void);
+void UART_init(uint32_t baud);
 
-/* Read and return the next received byte (blocks until a byte arrives) */
-char UART_getc(void);
+uint8_t UART_poll_command(uart_cmd_t *out_cmd);
 
-void send_int16_le(int16_t v);
-
-void send_tilt_frame(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg);
-
-#endif /* UART0_H */
+#endif /* UART0_H_ */

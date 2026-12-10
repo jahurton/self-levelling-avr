@@ -13,11 +13,33 @@ GPIO.h
 
 // I2C  -----------------
 
+
+
+#define MPU6050_ADDR             0x68U
+#define MPU6050_REG_PWR_MGMT_1   0x6BU
+#define MPU6050_REG_PWR_MGMT_2   0x6CU
+#define MPU6050_REG_ACCEL_XOUT_H 0x3BU
+#define MPU6050_REG_CONFIG 0x1AU
+/* MPU-6050 Motion Interrupt Registers */
+#define MPU6050_REG_SMPLRT_DIV      0x19U
+#define MPU6050_REG_ACCEL_CONFIG    0x1CU
+#define MPU6050_REG_MOT_THR         0x1FU
+#define MPU6050_REG_MOT_DUR         0x20U
+#define MPU6050_REG_INT_PIN_CFG     0x37U
+#define MPU6050_REG_INT_ENABLE      0x38U
+#define MPU6050_REG_INT_STATUS      0x3AU
+#define MPU6050_REG_SIGNAL_PATH_RST 0x68U
+#define MPU6050_REG_MOT_DETECT_CTRL 0x69U
+#define MPU_MOT_THR_2MG          15U    /* 15 * 2 mg = 30 mg wake sensitivity */
+#define MPU_MOT_DUR_MS           2U     /* 2 ms sustained motion to trigger */
+
 void i2c0_init_100k(void);
 uint8_t i2c0_read_reg(uint8_t dev_addr_7bit, uint8_t reg_addr, uint8_t *data);
 uint8_t i2c0_write_reg(uint8_t dev_addr_7bit, uint8_t reg_addr, uint8_t data);
 /* Burst read */
 uint8_t i2c0_read_bytes(uint8_t dev_addr_7bit, uint8_t start_reg, uint8_t *buf, uint8_t len);
+void mpu6050_enable_motion_irq(void);
+void mpu6050_disable_motion_irq(void);
 
 // SERVOS  ----------------
 

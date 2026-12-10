@@ -9,107 +9,157 @@
 #define F_CPU 16000000UL
 #endif
 
-#include "UART0.h"
 #include <avr/io.h>
+#include <avr/interrupt.h>
+#include "UART0.h"
 
-/* Initialize USART0 at the requested baud rate (e.g., 115200) */
-void UART_init(uint32_t baud) {
-	/* Calculate baud-rate prescaler for 2x asynchronous mode (divisor = 8 instead of 16) */
-	uint16_t ubrr = (uint16_t)((F_CPU / (8UL * baud)) - 1UL);
+#define RX_BUF_SIZE  64U                    /* Must be a power of 2 */
+#define RX_BUF_MASK  (RX_BUF_SIZE - 1U)
+#define CTRL_SOF  0x05U
+#define CTRL_EOF  0xFAU
+#define CTRL_LEN  17U
 
-	/* Load the 12-bit prescaler into high and low baud-rate registers */
-	UBRR0H = (uint8_t)(ubrr >> 8);
-	UBRR0L = (uint8_t)(ubrr & 0xFF);
 
-	/* Enable double-speed mode to reduce baud error at 115200 bps on a 16 MHz clock */
-	UCSR0A = (1 << U2X0);
 
-	/* Enable both receiver (RXEN0) and transmitter (TXEN0) on USART0 */
-	UCSR0B = (1 << RXEN0) | (1 << TXEN0);
+static volatile uint8_t rx_buf[RX_BUF_SIZE];
+static volatile uint8_t rx_head = 0U;
+static volatile uint8_t rx_tail = 0U;
 
-	/* Set frame format to 8 data bits, no parity, 1 stop bit (8-N-1) */
-	UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
-}
-
-/* Send a single character over UART0 (blocks until TX buffer is free) */
-void UART_putc(char c) {
-	/* Wait until UDRE0 is set, meaning UDR0 can accept a new byte to transmit */
-	while (!(UCSR0A & (1 << UDRE0))) {
-		/* Busy-wait for empty transmit buffer */
-	}
-
-	/* Writing to UDR0 starts shifting the byte out on TXD0 (PD1) */
-	UDR0 = (uint8_t)c;
-}
-
-/* Send a null-terminated text string over UART0 */
-void UART_puts(const char *str) {
-	/* Walk through characters until the null terminator '\0' */
-	while (*str) {
-		UART_putc(*str++);
+/* Fires only when a byte finishes arriving in UDR0 (0 CPU load when idle) */
+ISR(USART0_RX_vect) {
+	uint8_t byte = UDR0;
+	uint8_t next_head = (uint8_t)((rx_head + 1U) & RX_BUF_MASK);
+	if (next_head != rx_tail) {
+		rx_buf[rx_head] = byte;
+		rx_head = next_head;
 	}
 }
 
-/* Convert a signed 32-bit integer to decimal text and send it over UART0 */
-void UART_put_int32(int32_t val) {
-	char buf[12];  /* Enough space for '-' + up to 10 digits + safety margin */
-	uint8_t i = 0;
-
-	if (val < 0) {
-		UART_putc('-');
-		/* Convert magnitude to unsigned safely (handles -2147483648 without overflow) */
-		uint32_t uval = (uint32_t)(-(val + 1)) + 1U;
-
-		/* Extract digits in reverse order (least significant digit first) */
-		do {
-			buf[i++] = (char)('0' + (uval % 10U));
-			uval /= 10U;
-		} while (uval > 0U);
-		} 
-	else {
-		uint32_t uval = (uint32_t)val;
-
-		/* Extract digits in reverse order (least significant digit first) */
-		do {
-			buf[i++] = (char)('0' + (uval % 10U));
-			uval /= 10U;
-		} while (uval > 0U);
+static uint8_t rx_pop(uint8_t *out_byte) {
+	if (rx_head == rx_tail) {
+		return 0U;
 	}
-
-	/* Print digits back in ltr order */
-	while (i > 0) {
-		UART_putc(buf[--i]);
-	}
+	*out_byte = rx_buf[rx_tail];
+	rx_tail = (uint8_t)((rx_tail + 1U) & RX_BUF_MASK);
+	return 1U;
 }
 
-/* Return true if at least one unread byte has arrived in the RX buffer */
-uint8_t UART_available(void) {
-	/* RXC0 is set by hardware when unread data is sitting in the receive FIFO */
-	return (UCSR0A & (1 << RXC0)) != 0 ? 1 : 0;
-}
-
-/* Read and return the next received byte (blocks until a byte arrives) */
-char UART_getc(void) {
-	/* Wait until a byte arrives over RXD0 (PD0) */
-	while (!UART_available()) {
-		/* Busy-wait for incoming byte */
-	}
-
-	/* Reading UDR0 pops the received byte from the hardware buffer */
-	return (char)UDR0;
-}
-
-void send_int16_le(int16_t v) {
-	uint16_t u = (uint16_t)v;
+static void send_uint16_le(uint16_t u) {
 	UART_putc((char)(u & 0xFFU));
 	UART_putc((char)((u >> 8) & 0xFFU));
 }
 
-void send_tilt_frame(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg) {
+static void send_int16_le(int16_t v) {
+	send_uint16_le((uint16_t)v);
+}
+
+void UART_init(uint32_t baud) {
+	/* Double-speed async mode (U2X0 = 1) for lower baud error at 16 MHz */
+	uint16_t ubrr = (uint16_t)((F_CPU / (8UL * baud)) - 1UL);
+
+	UCSR0A = (1 << U2X0);
+	UBRR0H = (uint8_t)(ubrr >> 8);
+	UBRR0L = (uint8_t)(ubrr & 0xFFU);
+
+	/* 8 data bits, no parity, 1 stop bit (8N1) */
+	UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+
+	/* Enable TX, RX, and RX Complete Interrupt */
+	UCSR0B = (1 << TXEN0) | (1 << RXEN0) | (1 << RXCIE0);
+}
+
+void UART_putc(char c) {
+	uint16_t timeout = 5000U;   /* ~2-3 ms max at 16 MHz */
+	while (((UCSR0A & (1 << UDRE0)) == 0U) && (--timeout > 0U)) { }
+	if (timeout > 0U) {
+		UDR0 = (uint8_t)c;
+	}
+}
+
+void UART_send_telemetry(int16_t x_cdeg, int16_t y_cdeg, int16_t z_cdeg,
+uint16_t servo_a, uint16_t servo_b,
+uint8_t state, int16_t op_mode) {
 	UART_putc((char)0x03U);
 	send_int16_le(x_cdeg);
 	send_int16_le(y_cdeg);
 	send_int16_le(z_cdeg);
-	UART_putc((char)system_status);
+	send_uint16_le(servo_a);
+	send_uint16_le(servo_b);
+	UART_putc((char)state);
+	send_int16_le(op_mode);
 	UART_putc((char)0xFCU);
+}
+
+uint8_t UART_poll_command(uart_cmd_t *out_cmd)
+{
+	static uint8_t pkt[CTRL_LEN];
+	static uint8_t pkt_idx = 0U;
+
+	uint8_t b;
+
+	out_cmd->valid = 0U;
+
+	while (rx_pop(&b))
+	{
+		/* Wait for start-of-frame */
+		if (pkt_idx == 0U)
+		{
+			if (b == CTRL_SOF)
+			{
+				pkt[pkt_idx++] = b;
+			}
+			continue;
+		}
+
+		pkt[pkt_idx++] = b;
+
+		/* Complete packet received */
+		if (pkt_idx >= CTRL_LEN)
+		{
+			pkt_idx = 0U;
+
+			/* Validate end-of-frame */
+			if (pkt[CTRL_LEN - 1U] != CTRL_EOF)
+			{
+				continue;
+			}
+
+			/* Decode little-endian uint16 values */
+			out_cmd->kp =
+			(uint16_t)pkt[1] |
+			((uint16_t)pkt[2] << 8);
+
+			out_cmd->ki =
+			(uint16_t)pkt[3] |
+			((uint16_t)pkt[4] << 8);
+
+			out_cmd->kd =
+			(uint16_t)pkt[5] |
+			((uint16_t)pkt[6] << 8);
+
+			out_cmd->int_limit =
+			(uint16_t)pkt[7] |
+			((uint16_t)pkt[8] << 8);
+
+			out_cmd->op_mode =
+			(uint16_t)pkt[9] |
+			((uint16_t)pkt[10] << 8);
+
+			out_cmd->servo_a =
+			(uint16_t)pkt[11] |
+			((uint16_t)pkt[12] << 8);
+
+			out_cmd->servo_b =
+			(uint16_t)pkt[13] |
+			((uint16_t)pkt[14] << 8);
+			
+			out_cmd->manual_en = (uint8_t)pkt[15];
+
+			out_cmd->valid = 1U;
+
+			return 1U;
+		}
+	}
+
+	return 0U;
 }

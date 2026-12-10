@@ -30,13 +30,13 @@ typedef enum {
 	STATE_TEST_B_MAX,
 	STATE_RESET
 } system_state_t;
-
+/*
 ISR(PCINT0_vect) {
 	if (!(PINB & (1 << PB7))) {
 		sw0_press_pending = 1U;
 	}
 }
-
+*/
 static void led0_set(uint8_t on) {
 	if (on) {
 		PORTB |= (1 << PB5);
