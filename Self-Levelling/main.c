@@ -1,606 +1,453 @@
 /*
- * Self-Levelling.c
+ * main.c  -  Self-levelling platform
  *
  * Created: 01/12/2026 15:59:49
  * Author : JAHurton
+ *
+ * PROGRAM OVERVIEW: a self-levelling platform. An MPU-6050
+ * gyro/accelerometer measures tilt and a PID controller moves two servos to
+ * keep the platform level. Every 10 ms (100 Hz) the main loop reads the
+ * sensor, filters it, runs the controller, sends telemetry over UART and
+ * handles commands from a PC dashboard. After 5 s without movement the MCU
+ * enters a low-power sleep and wakes on button press or movement. 
+ *
+ *
+ * Top-level application: state machine, tilt estimation and the 10 ms
+ * control loop. The hardware drivers live in the "drivers" folder.
+ *
+ *
+ * EXPLANATION - FILE LAYOUT:
+ *   main.c            state machine, tilt estimation, main loop
+ *   drivers/config.h  F_CPU (CPU clock), + other global config (none used)
+ *   drivers/I2C.*     I2C driver
+ *   drivers/MPU6050.* gyro / accelerometer driver
+ *   drivers/SERVO.*   servo PWM driver (Timer1)
+ *   drivers/GPIO.*    LED0 and SW0
+ *   drivers/TICK.*    10 ms control tick (Timer2)
+ *   drivers/POWER.*   low-power polling sleep
+ *   drivers/CONTROL.* PID controller, hysteresis, stall detection
+ *   drivers/UART0.*   serial link to the dashboard
  */
 
-#ifndef F_CPU
-#define F_CPU 16000000UL
-#endif
+#include "drivers/config.h"
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
-#include <avr/sleep.h>
 #include <avr/wdt.h>
 #include <util/delay.h>
 #include <stdint.h>
-#include <math.h>
+
 #include "drivers/GPIO.h"
+#include "drivers/I2C.h"
+#include "drivers/MPU6050.h"
+#include "drivers/SERVO.h"
+#include "drivers/TICK.h"
+#include "drivers/POWER.h"
+#include "drivers/CONTROL.h"
 #include "drivers/UART0.h"
 
-/* MPU-6050 I2C address & registers */
-#define MPU6050_ADDR             0x68U
-#define MPU6050_REG_PWR_MGMT_1   0x6BU
-#define MPU6050_REG_ACCEL_XOUT_H 0x3BU
+/* ------------------------------------------------------------------ tuning */
 
-/* Default +-2g (16384 LSB/g) and +-250 dps (131 LSB/(deg/s)) */
-#define ACCEL_LSB_PER_G          16384.0f
-#define GYRO_LSB_PER_DPS         131.0f
-#define RAD_TO_DEG               57.2957795f
-
-/* Timer2 ~100.16 Hz tick: (155 + 1) * 1024 / 16 MHz */
-#define TICK_DT_S                0.009984f
+/* Complementary filter weight. After testing, only a very small compensation
+ * from the accelerometer is needed to correct drift */
 #define COMP_ALPHA               0.99f
-#define CAL_SAMPLES              50U
 
-/* Calibrated safe per-servo bounds (buffered away from collinear lockup) */
-#define SERVO_A_MIN_SAFE_US      700U
-#define SERVO_A_MID_SAFE_US      1500U
-#define SERVO_A_MAX_SAFE_US      2200U
+/* Low-pass filter for the gyro rate */
+#define RATE_LP_ALPHA            0.30f
 
-#define SERVO_B_MIN_SAFE_US      700U
-#define SERVO_B_MID_SAFE_US      1500U
-#define SERVO_B_MAX_SAFE_US      2200U
+/* Sign correction to servo direction, since they could not both be mounted the 
+ * same way round  */
+#define SERVO_ROLL_SIGN          (-1.0f)
+#define SERVO_PITCH_SIGN         ( 1.0f)
 
-/* Feedback polarity:
- * +ServoA -> +X tilt, so -X tilt corrects +X error (-1.0f)
- * +ServoB -> -Y tilt, so +Y tilt corrects +Y error (+1.0f) */
-#define SERVO_A_SIGN             (-1.0f)
-#define SERVO_B_SIGN             ( 1.0f)
+/* Level offset in degrees: this was used early in the project to correct for
+ * the IMU being mounted slightly crooked, but no longer needed */
+#define ROLL_TRIM_DEG            0.0f
+#define PITCH_TRIM_DEG           0.0f
 
-/* Level offsets (enter non-zero trim if IMU mounting is slightly angled) */
-#define X_TRIM_DEG               0.0f
-#define Y_TRIM_DEG               0.0f
+/* Slew-rate limit: the servo pulse width may change by at most
+ * 50 us per 10 ms tick (5000 us per second). This smooths the motion and
+ * limits current spikes in the servos. */
+#define MAX_SLEW_STEP_US         50U
 
-/* Default PID & deadband parameters (editable live via UART) */
-#define DEFAULT_KP_US_PER_DEG    24.0f
-#define DEFAULT_KI_US_PER_DEG_S  170.0f
-#define DEFAULT_KD_US_PER_DPS    0.7f
-#define DEFAULT_INT_LIMIT_US     700.0f
+/* Gentle start. For WAKE_RAMP_TICKS ticks (100 = 1 s) after (re)starting, 
+ * the permitted servo speed ramps linearly from WAKE_RAMP_MIN_STEP_US 
+ * (4 us per tick) up to MAX_SLEW_STEP_US. This prevents violent jerking
+ * on power up or when waking from sleep */
+#define WAKE_RAMP_TICKS          100U
+#define WAKE_RAMP_MIN_STEP_US    4U
 
-#define RATE_LP_ALPHA            0.30f      /* First-order gyro rate LPF (~5.7 Hz) */
+/* After 500 ticks (5 s) with both axes inside the hold band the
+ * system goes to sleep (wake-up thresholds in POWER.c) */
+#define SLEEP_INACTIVITY_TICKS   500U
 
-/* Hold-in-band with hysteresis */
-#define HOLD_ENTER_DEG           0.6f
-#define HOLD_EXIT_DEG            0.7f
-#define MAX_SLEW_STEP_US         50U        /* per 10 ms tick */
+/* Dashboard works in whole numbers, so every gain is sent multiplied by 10 
+ * to allow one decimal place (a value of 240 means kp = 24.0) */
+#define DASH_SCALE               10.0f
 
-/* Stall detection tuning */
-#define STALL_WINDOW_TICKS       20U        /* ~200 ms evaluation window */
-#define STALL_MIN_ERR_DEG        5.0f       /* Check stall when tilt error > 5 deg */
-#define STALL_MIN_TILT_DEG       0.2f       /* Minimum expected recovery motion */
-#define STALL_TRIPS_REQUIRED     3U         /* ~0.6 s persistent stall before cut */
+/* Flag for failed IMU read this tick */
+#define STATE_IMU_FAULT          0xFFU
 
-/* Polling sleep tuning */
-#define SLEEP_INACTIVITY_TICKS   500U       /* 5.0 s settled before entering sleep */
-#define WAKE_TILT_THRESH_DEG     1.5f       /* Wake if tilted > 1.5 deg from sleep angle */
-#define WAKE_GYRO_THRESH_RAW     400        /* Wake if angular rate > ~3 deg/s */
+/* After this many ticks failed reading IMU, default to safe FAULT mode */
+#define IMU_FAULT_CUT_TICKS      20U
 
+/* ------------------------------------------------------------------ types */
+
+/* State machine:
+ * - CTRL_IDLE (0): power-up state, servos off until SW0 is pressed.
+ * - CTRL_ACTIVE (1): self-levelling running.
+ * - CTRL_MANUAL (2): dashboard sets the servo positions directly.
+ * - CTRL_STOPPED_USER (3): SW0 pressed while active; servos off.
+ * - CTRL_STOPPED_STALL (4): stall detected: servos off, LED0 on.
+ * - CTRL_SLEEP (5): power-down sleep.
+ * - CTRL_STOPPED_FAULT (6): IMU lost while active: servos off, LED0 on. */
 typedef enum {
-	CTRL_IDLE = 0U,
-	CTRL_ACTIVE,
-	CTRL_MANUAL,
-	CTRL_STOPPED_USER,
-	CTRL_STOPPED_STALL,
-	CTRL_SLEEP
+    CTRL_IDLE = 0U,
+    CTRL_ACTIVE,
+    CTRL_MANUAL,
+    CTRL_STOPPED_USER,
+    CTRL_STOPPED_STALL,
+    CTRL_SLEEP,
+    CTRL_STOPPED_FAULT
 } ctrl_state_t;
 
+/* Control loop data */
 typedef struct {
-	int16_t ax;
-	int16_t ay;
-	int16_t az;
-	int16_t gx;
-	int16_t gy;
-	int16_t gz;
-} mpu6050_raw_t;
+    ctrl_state_t     state;
+    ctrl_params_t    params;            // live, dashboard-editable settings
 
-typedef struct {
-	float kp_us_per_deg;
-	float ki_us_per_deg_s;
-	float kd_us_per_dps;
-	float integral_limit_us;
-	int16_t op_mode;
-	uint16_t manual_a_us;
-	uint16_t manual_b_us;
-} ctrl_params_t;
+    float            gx_bias, gy_bias, gz_bias;			// gyro offsets (counts) 
+    float            roll_deg, pitch_deg, yaw_deg;		// angle estimates        
+    float            rate_roll_f, rate_pitch_f;			// low-pass filtered rates
 
-static ctrl_state_t state = CTRL_IDLE;
-static ctrl_state_t wake_state = CTRL_ACTIVE;
+    float            integ_roll_us, integ_pitch_us;		// PID integral terms
+    uint8_t          hold_roll, hold_pitch;				// hysteresis flags
+    uint16_t         target_roll_us, target_pitch_us;	// target servo pulse widths
 
-static ctrl_params_t params = {
-	.kp_us_per_deg     = DEFAULT_KP_US_PER_DEG,
-	.ki_us_per_deg_s   = DEFAULT_KI_US_PER_DEG_S,
-	.kd_us_per_dps     = DEFAULT_KD_US_PER_DPS,
-	.integral_limit_us = DEFAULT_INT_LIMIT_US,
-	.op_mode           = 0,
-	.manual_a_us       = SERVO_A_MID_SAFE_US,
-	.manual_b_us       = SERVO_B_MID_SAFE_US
-};
+    stall_detector_t stall;
+    uint16_t         settled_ticks;     // how long both axes were in the hold band
+    uint8_t          wake_ramp_ticks;   // soft-start counter, counts down to 0
 
-static volatile uint8_t tick = 0U;
-ISR(TIMER2_COMPA_vect) { tick = 1U; }
+    uint8_t          imu_ok;            // Successful IMU read flag
+    uint8_t          i2c_fail_streak;   // consecutive failed reads (for recovery)
+    uint8_t          imu_fault_ticks;   // consecutive failed reads (for safe state)
+    uint16_t         manual_idle_ticks; // ticks since the last dashboard frame
+} platform_t;
 
-/* Wakes CPU from SLEEP_MODE_PWR_DOWN every 125 ms */
-ISR(WDT_vect) { }
-	
-ISR(PCINT0_vect) {
-	/* Wakes CPU from SLEEP_MODE_PWR_DOWN on SW0 edge; sw0_pressed_event() handles debouncing */
+/* Polarity and servo range of the two axes. */
+static const axis_cfg_t roll_cfg  = { SERVO_ROLL_SIGN,  SERVO_MID_US, SERVO_MIN_US, SERVO_MAX_US };
+static const axis_cfg_t pitch_cfg = { SERVO_PITCH_SIGN, SERVO_MID_US, SERVO_MIN_US, SERVO_MAX_US };
+
+/* ----------------------------------------------------------- state helpers */
+
+/* Puts the controller into a clean starting condition */
+static void control_reset(platform_t *s) {
+    s->integ_roll_us   = 0.0f;
+    s->integ_pitch_us  = 0.0f;
+    s->hold_roll       = 0U;
+    s->hold_pitch      = 0U;
+    s->target_roll_us  = servo_get_us(SERVO_ROLL);
+    s->target_pitch_us = servo_get_us(SERVO_PITCH);
+    stall_reset(&s->stall, s->roll_deg, s->pitch_deg);
+    s->settled_ticks   = 0U;
+    s->wake_ramp_ticks = WAKE_RAMP_TICKS;
 }
 
-/* --- Utility & Hardware Helpers --- */
+/* Reads the sensor and updates the angle estimate.
+ *  gyro rate in deg/s = (raw - bias) / 131.
+ *  rate_roll_f / rate_pitch_f: low-pass filtered rates for the D term.
+ *  Complementary filter: new angle = alpha x (old angle + gyro rate x dt)
+ *   + (1 - alpha) x accelerometer angle  */
+static void imu_update(platform_t *s) {
+    mpu6050_raw_t imu;
 
-static uint16_t clamp_u16(float val, uint16_t min_us, uint16_t max_us) {
-	if (val <= (float)min_us) return min_us;
-	if (val >= (float)max_us) return max_us;
-	return (uint16_t)(val + 0.5f);
+    s->imu_ok = mpu6050_read_raw(&imu);
+
+    if (s->imu_ok) {
+        s->i2c_fail_streak = 0U;
+        s->imu_fault_ticks = 0U;
+
+        float acc_roll_deg = 0.0f, acc_pitch_deg = 0.0f;
+        mpu6050_accel_angles_deg(&imu, &acc_roll_deg, &acc_pitch_deg);
+
+        float gx_dps = ((float)imu.gx - s->gx_bias) / GYRO_LSB_PER_DPS;
+        float gy_dps = ((float)imu.gy - s->gy_bias) / GYRO_LSB_PER_DPS;
+        float gz_dps = ((float)imu.gz - s->gz_bias) / GYRO_LSB_PER_DPS;
+
+        // First-order low-pass filter: moves filtered alpha towards the new reading 
+        s->rate_roll_f  += RATE_LP_ALPHA * (gx_dps - s->rate_roll_f);
+        s->rate_pitch_f += RATE_LP_ALPHA * (gy_dps - s->rate_pitch_f);
+
+        s->roll_deg  = COMP_ALPHA * (s->roll_deg  + gx_dps * TICK_DT_S) + (1.0f - COMP_ALPHA) * acc_roll_deg;
+        s->pitch_deg = COMP_ALPHA * (s->pitch_deg + gy_dps * TICK_DT_S) + (1.0f - COMP_ALPHA) * acc_pitch_deg;
+
+        // Keep the yaw angle inside -180 -> +180 deg 
+        s->yaw_deg += gz_dps * TICK_DT_S;
+        if (s->yaw_deg > 180.0f)       { s->yaw_deg -= 360.0f; }
+        else if (s->yaw_deg < -180.0f) { s->yaw_deg += 360.0f; }
+    } else {
+        if (s->imu_fault_ticks < 255U) {
+            s->imu_fault_ticks++;
+        }
+        s->i2c_fail_streak++;
+		// If the read fails, the failure counters are updated; two in a row trigger I2C recovery.
+        if (s->i2c_fail_streak >= 2U) {
+            mpu6050_recover();
+            s->i2c_fail_streak = 0U;
+        }
+    }
 }
 
-static float clamp_f(float val, float min_v, float max_v) {
-	if (val < min_v) return min_v;
-	if (val > max_v) return max_v;
-	return val;
+/* Safe state on sensor loss: before, the controller kept driving the
+ * servos from stale angles when the IMU stopped answering.
+ */
+static void check_imu_fault(platform_t *s) {
+    if ((s->state == CTRL_ACTIVE) && (s->imu_fault_ticks >= IMU_FAULT_CUT_TICKS)) {
+        s->state = CTRL_STOPPED_FAULT;
+        led0_on();
+        servo_stop_all();
+    }
 }
 
-static void cut_servos(void) {
-	servo_a_stop();
-	servo_b_stop();
+/* SW0 toggles self-levelling ON / OFF. One press while ACTIVE stops the controller, 
+ * a press in any other state triggers a clean start */
+static void handle_button(platform_t *s) {
+    if (!sw0_pressed_event()) {
+        return;
+    }
+
+    if (s->state != CTRL_ACTIVE) {
+        /* Clear fault LED state after manual resume */
+        led0_off();
+        s->state = CTRL_ACTIVE;
+        control_reset(s);
+    } else {
+        s->state = CTRL_STOPPED_USER;
+        servo_stop_all();
+    }
 }
 
-static uint8_t wake_ramp_ticks = 100U;
+/* Normally the servo target can move up to MAX_SLEW_STEP_US, but during start
+ * or wake we ramp up to this to prevent jerking */
+static uint16_t next_slew_step(platform_t *s) {
+    uint16_t slew_step = MAX_SLEW_STEP_US;
 
-static void tick_init(void) {
-	TCCR2A = (1 << WGM21);                              /* CTC mode */
-	TCCR2B = (1 << CS22) | (1 << CS21) | (1 << CS20);   /* clk/1024 = 15625 Hz */
-	OCR2A  = 155;                                       /* 156 counts -> 100.16 Hz */
-	TIMSK2 = (1 << OCIE2A);
+    if (s->wake_ramp_ticks > 0U) {
+        uint16_t elapsed = WAKE_RAMP_TICKS - s->wake_ramp_ticks;
+        slew_step = (uint16_t)(WAKE_RAMP_MIN_STEP_US +
+                    ((uint32_t)(MAX_SLEW_STEP_US - WAKE_RAMP_MIN_STEP_US) * elapsed) / WAKE_RAMP_TICKS);
+        s->wake_ramp_ticks--;
+    }
+    return slew_step;
 }
 
-static uint8_t sw0_pressed_event(void) {
-	static uint8_t stable_state = 1U;
-	static uint8_t bounce_cnt = 0U;
+/* Closed-loop self-levelling (only in CTRL_ACTIVE). Sub-steps:
+ * error calculation, hysteresis hold flags, settle timer for sleep, PID,
+ * slew-limited servo drive, stall detection. */
+static void run_active_control(platform_t *s, uint16_t slew_step) {
+    // Error = how far the estimated angle is from level: the controller tries to bring it to zero
+    float err_roll  = s->roll_deg  - ROLL_TRIM_DEG;
+    float err_pitch = s->pitch_deg - PITCH_TRIM_DEG;
 
-	uint8_t raw = ((PINB & (1 << PB7)) == 0U) ? 0U : 1U;
+    // Hysteresis flag of each axis 1 means the axis is within deadband and the servo is left alone
+    s->hold_roll  = update_hold(s->hold_roll,  err_roll);
+    s->hold_pitch = update_hold(s->hold_pitch, err_pitch);
 
-	if (raw == stable_state) {
-		bounce_cnt = 0U;
-		return 0U;
-	}
+    // Count consecutive ticks in which both axes are idle: sleep after SLEEP_INACTIVITY_TICKS
+    if (s->hold_roll && s->hold_pitch) {
+        if (s->settled_ticks < SLEEP_INACTIVITY_TICKS) {
+            s->settled_ticks++;
+        }
+    } else {
+        s->settled_ticks = 0U;	// reset counter if any movement needed
+    }
 
-	bounce_cnt++;
-	if (bounce_cnt >= 3U) {             /* ~30 ms debounce at 100 Hz */
-		stable_state = raw;
-		bounce_cnt = 0U;
-		if (stable_state == 0U) {
-			return 1U;
-		}
-	}
-	return 0U;
+    if (s->settled_ticks >= SLEEP_INACTIVITY_TICKS) {
+        s->state = CTRL_SLEEP;
+        s->settled_ticks = 0U;
+    }
+
+    /* Only run the PID calculation when the axis is outside the deadband.
+     * While holding, target is static, so the servo idles and integral doesn't increase */
+    if (!s->hold_roll) {
+        s->target_roll_us = axis_ctrl(&s->params, &roll_cfg, &s->integ_roll_us,
+                                      err_roll, s->rate_roll_f, TICK_DT_S);
+    }
+    if (!s->hold_pitch) {
+        s->target_pitch_us = axis_ctrl(&s->params, &pitch_cfg, &s->integ_pitch_us,
+                                       err_pitch, s->rate_pitch_f, TICK_DT_S);
+    }
+
+    // Move each servo towards its target by at most slew_step us this tick
+    servo_step_toward(SERVO_ROLL,  s->target_roll_us,  slew_step);
+    servo_step_toward(SERVO_PITCH, s->target_pitch_us, slew_step);
+
+    // Stall detection: looks for servo commands having no effect
+    if (stall_update(&s->stall, s->roll_deg, s->pitch_deg, err_roll, err_pitch)) {
+        s->state = CTRL_STOPPED_STALL;
+        led0_on();
+        servo_stop_all();
+    }
 }
 
-/* --- MPU-6050 & I2C Bus Recovery --- */
+/* Engages sleep mode. The function only returns on waking, then all control state is 
+ * reset for a clean restart into ACTIVE mode */
+static void go_to_sleep(platform_t *s) {
+    // Make sure the final telemetry frame has  left the UART 
+    UART_flush();
 
-static void mpu6050_configure(void) {
-	i2c0_write_reg(MPU6050_ADDR, MPU6050_REG_PWR_MGMT_1, 0x01U); /* Wake, X-gyro PLL */
-	i2c0_write_reg(MPU6050_ADDR, 0x1AU, 0x04U);                  /* ~21 Hz DLPF */
-	i2c0_write_reg(MPU6050_ADDR, 0x19U, 9U);                     /* 100 Hz sample rate */
+    wake_ref_t ref = { s->roll_deg, s->pitch_deg, s->gx_bias, s->gy_bias };
+    power_polling_sleep(&ref, &s->roll_deg, &s->pitch_deg);
+
+    s->state = CTRL_ACTIVE;
+    control_reset(s);
+    s->rate_roll_f  = 0.0f;
+    s->rate_pitch_f = 0.0f;
 }
 
-static void i2c0_recover_and_reinit_mpu(void) {
-	TWCR0 = 0U;
+/* EXPLANATION: Sends one telemetry frame to the dashboard. The frame is queued and 
+ * sent in the background by an interrupt in UART0.c */
+static void send_telemetry(const platform_t *s) {
+    telemetry_t t;
 
-	DDRC  &= ~(1 << PC4);
-	PORTC |=  (1 << PC4) | (1 << PC5);
-	DDRC  |=  (1 << PC5);
-	_delay_us(10);
+    t.roll_cdeg  = (int16_t)(s->roll_deg  * 100.0f);
+    t.pitch_cdeg = (int16_t)(s->pitch_deg * 100.0f);
+    t.yaw_cdeg   = (int16_t)(s->yaw_deg   * 100.0f);
+    t.servo_a_us = servo_get_us(SERVO_A);
+    t.servo_b_us = servo_get_us(SERVO_B);
+    t.state      = s->imu_ok ? (uint8_t)s->state : STATE_IMU_FAULT;
+    t.op_mode    = s->params.op_mode;
 
-	for (uint8_t i = 0U; i < 9U; i++) {
-		if ((PINC & (1 << PC4)) != 0U) {
-			break;
-		}
-		PORTC &= ~(1 << PC5);
-		_delay_us(10);
-		PORTC |=  (1 << PC5);
-		_delay_us(10);
-	}
-
-	PORTC &= ~(1 << PC4);
-	DDRC  |=  (1 << PC4);
-	_delay_us(10);
-	PORTC |=  (1 << PC5);
-	_delay_us(10);
-	PORTC |=  (1 << PC4);
-	_delay_us(10);
-
-	DDRC  &= ~((1 << PC4) | (1 << PC5));
-	PORTC |=  (1 << PC4) | (1 << PC5);
-
-	i2c0_init_100k();
-	mpu6050_configure();
+    UART_send_telemetry(&t);
 }
 
-static uint8_t mpu6050_read_raw(mpu6050_raw_t *out) {
-	uint8_t raw[14];
-	if (!i2c0_read_bytes(MPU6050_ADDR, MPU6050_REG_ACCEL_XOUT_H, raw, 14U)) {
-		return 0U;
-	}
+/* Processes command frames the dashboard sent since the previous tick. A command orders
+ * new PID gains, the integral limit, the op mode, two manual servo positions and a "manual 
+ * enable" flag. This function copies the values to parameters and switches ACTIVE/MANUAL */
+static void apply_dashboard_commands(platform_t *s) {
+    uart_cmd_t cmd;
 
-	/* IMU is mounted upside-down (rotated 180 deg about X): negate ay, az, gy, gz */
-	out->ax = (int16_t)(((uint16_t)raw[0] << 8) | raw[1]);
-	out->ay = (-1 * (int16_t)(((uint16_t)raw[2] << 8) | raw[3]));
-	out->az = (-1 * (int16_t)(((uint16_t)raw[4] << 8) | raw[5]));
-	out->gx = (int16_t)(((uint16_t)raw[8]  << 8) | raw[9]);
-	out->gy = (-1 * (int16_t)(((uint16_t)raw[10] << 8) | raw[11]));
-	out->gz = (-1 * (int16_t)(((uint16_t)raw[12] << 8) | raw[13]));
-	return 1U;
+    while (UART_poll_command(&cmd)) {
+        ctrl_params_t *p = &s->params;
+
+        s->manual_idle_ticks = 0U;
+
+        p->kp_us_per_deg     = (float)cmd.kp        / DASH_SCALE;
+        p->ki_us_per_deg_s   = (float)cmd.ki        / DASH_SCALE;
+        p->kd_us_per_dps     = (float)cmd.kd        / DASH_SCALE;
+        p->integral_limit_us = (float)cmd.int_limit / DASH_SCALE;
+        p->op_mode           = cmd.op_mode;
+
+        if (cmd.manual_en) {
+            // Take the servo positions from the dashboard and enter manual mode
+            p->manual_roll_us  = servo_clamp_us(cmd.servo_a);
+            p->manual_pitch_us = servo_clamp_us(cmd.servo_b);
+            s->state = CTRL_MANUAL;
+        } else if (s->state == CTRL_MANUAL) {
+            // Clean return to ACTIVE mode
+            s->state = CTRL_ACTIVE;
+            control_reset(s);
+        }
+    }
 }
 
-static void compute_accel_rp_deg(const mpu6050_raw_t *d, float *roll_deg, float *pitch_deg) {
-	float ax = (float)d->ax / ACCEL_LSB_PER_G;
-	float ay = (float)d->ay / ACCEL_LSB_PER_G;
-	float az = (float)d->az / ACCEL_LSB_PER_G;
-
-	*roll_deg  = atan2f(ay, az) * RAD_TO_DEG;
-	*pitch_deg = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG;
+/* MPU6050 start-up check. Sensor needs about 100 ms after power-up before it answers.
+ * Sets sensor configuration and returns 1 on success. */
+static uint8_t init_imu(void) {
+    for (uint8_t attempt = 0U; attempt < 5U; attempt++) {
+        if (mpu6050_present() && mpu6050_configure()) {
+            return 1U;
+        }
+        _delay_ms(50);
+    }
+    return 0U;
 }
 
-/* --- Watchdog Polling Sleep --- */
-
-static void wdt_enable_125ms_irq(void) {
-	cli();
-	wdt_reset();
-	MCUSR &= ~(1 << WDRF);
-	WDTCSR |= (1 << WDCE) | (1 << WDE);
-	WDTCSR  = (1 << WDIE) | (1 << WDP1) | (1 << WDP0);
-	sei();
+/* Fault indication for a missing sensor: stop the servos and blink LED0 */
+static void fault_blink_forever(void) {
+    servo_stop_all();
+    for (;;) {
+        led0_toggle();
+        _delay_ms(100);
+    }
 }
 
-static void wdt_disable_irq(void) {
-	cli();
-	wdt_reset();
-	MCUSR &= ~(1 << WDRF);
-	WDTCSR |= (1 << WDCE) | (1 << WDE);
-	WDTCSR  = 0x00U;
-	sei();
-}
-
-static ctrl_state_t enter_polling_sleep(float sleep_x_deg, float sleep_y_deg,
-                                        float gx_bias, float gy_bias,
-                                        float *out_x_deg, float *out_y_deg,
-                                        ctrl_state_t resume_state)
-{
-	mpu6050_raw_t sample;
-	cut_servos();
-
-	/* Enable PCINT7 (PB7 / SW0) so button presses wake immediately */
-	PCMSK0 |= (1 << PCINT7);
-	PCIFR   = (1 << PCIF0);
-	PCICR  |= (1 << PCIE0);
-
-	wdt_enable_125ms_irq();
-
-	while (1) {
-		set_sleep_mode(SLEEP_MODE_PWR_DOWN);
-		cli();
-		sleep_enable();
-		sei();
-		sleep_cpu();
-		sleep_disable();
-
-		/* 1. Check if SW0 (PB7) was pressed */
-		if ((PINB & (1 << PB7)) == 0U) {
-			break;
-		}
-
-		/* 2. Poll MPU-6050 for tilt change or rotational bump */
-		if (mpu6050_read_raw(&sample)) {
-			float acc_x = 0.0f, acc_y = 0.0f;
-			compute_accel_rp_deg(&sample, &acc_x, &acc_y);
-
-			int16_t gx_net = (int16_t)(sample.gx - (int16_t)gx_bias);
-			int16_t gy_net = (int16_t)(sample.gy - (int16_t)gy_bias);
-			if (gx_net < 0) gx_net = -gx_net;
-			if (gy_net < 0) gy_net = -gy_net;
-
-			if ((fabsf(acc_x - sleep_x_deg) > WAKE_TILT_THRESH_DEG) ||
-			    (fabsf(acc_y - sleep_y_deg) > WAKE_TILT_THRESH_DEG) ||
-			    (gx_net > WAKE_GYRO_THRESH_RAW) ||
-			    (gy_net > WAKE_GYRO_THRESH_RAW)) {
-				*out_x_deg = acc_x;
-				*out_y_deg = acc_y;
-				break;
-			}
-		}
-	}
-
-	wdt_disable_irq();
-	PCICR &= ~(1 << PCIE0);
-	wake_ramp_ticks = 100U;
-	return resume_state;
-}
-
-/* --- Dashboard UART Commands & PID Control --- */
-
-static uart_cmd_t cmd;
-
-static void apply_dashboard_commands(ctrl_params_t *p, ctrl_state_t *st,
-                                     float *integ_a_us, float *integ_b_us)
-{
-	while (UART_poll_command(&cmd)) {
-		if (cmd.valid) {
-			p->kp_us_per_deg     = (cmd.kp / 10.0f);
-			p->ki_us_per_deg_s   = (cmd.ki / 10.0f);
-			p->kd_us_per_dps     = (cmd.kd / 10.0f);
-			p->integral_limit_us = (cmd.int_limit / 10.0f);
-			p->op_mode           = cmd.op_mode;
-
-			if (cmd.manual_en) {
-				p->manual_a_us = clamp_u16(cmd.servo_a, SERVO_A_MIN_SAFE_US, SERVO_A_MAX_SAFE_US);
-				p->manual_b_us = clamp_u16(cmd.servo_b, SERVO_B_MIN_SAFE_US, SERVO_B_MAX_SAFE_US);
-				*st = CTRL_MANUAL;
-			} else if (*st == CTRL_MANUAL) {
-				*integ_a_us = 0.0f;
-				*integ_b_us = 0.0f;
-				*st = CTRL_ACTIVE;
-			}
-		}
-	}
-}
-
-static uint8_t update_hold(uint8_t hold, float err_deg) {
-	float a = fabsf(err_deg);
-	if (hold) {
-		return (a < HOLD_EXIT_DEG) ? 1U : 0U;
-	}
-	return (a < HOLD_ENTER_DEG) ? 1U : 0U;
-}
-
-static uint16_t axis_ctrl(float *integ, float err_deg, float rate_dps, float sign,
-                          uint16_t mid, uint16_t lo, uint16_t hi)
-{
-	float pd = sign * (params.kp_us_per_deg * err_deg + params.kd_us_per_dps * rate_dps);
-	float di = sign * params.ki_us_per_deg_s * err_deg * TICK_DT_S;
-
-	float i_new = clamp_f(*integ + di, -params.integral_limit_us, params.integral_limit_us);
-	float cmd_us = (float)mid + pd + i_new;
-
-	/* Anti-windup: do not integrate further into a limit */
-	if ((cmd_us > (float)hi && di > 0.0f) || (cmd_us < (float)lo && di < 0.0f)) {
-		i_new = *integ;
-		cmd_us = (float)mid + pd + i_new;
-	}
-
-	*integ = i_new;
-	return clamp_u16(cmd_us, lo, hi);
-}
-
-/* --- Main Control Loop --- */
+/* ---------------------------------------------------------------- main loop */
 
 int main(void) {
-	wdt_disable(); /* Clear WDT in case WDE remained active across reset */
+	// Initialisation of GPIO, servos, UART, I2C, tick, power
+    wdt_disable(); // Make sure watchdog timer is not runnning from a previous instance
+    led0_init();
+    sw0_init();
+    servo_pwm_init();
+    UART_init(57600);
+    i2c0_init_100k();
+    tick_init();
+    sei();
 
-	mpu6050_raw_t imu;
+    if (!init_imu()) {
+        fault_blink_forever();
+    }
+    _delay_ms(100);     // let the sensor and filter settle
 
-	sw0_init();
-	servo_pwm_init();
-	cut_servos();               /* Start idle until first SW0 press */
+    platform_t s = {
+        .state           = CTRL_IDLE,
+        .wake_ramp_ticks = WAKE_RAMP_TICKS
+    };
+    ctrl_params_init(&s.params);
 
-	UART_init(57600);
-	i2c0_init_100k();
-	tick_init();
-	sei();
+    // Roll and pitch start values from the accelerometer
+    {
+        mpu6050_raw_t imu;
+        if (mpu6050_read_raw(&imu)) {
+            mpu6050_accel_angles_deg(&imu, &s.roll_deg, &s.pitch_deg);
+        }
+    }
 
-	mpu6050_configure();
-	_delay_ms(100);
+    s.target_roll_us  = servo_get_us(SERVO_ROLL);
+    s.target_pitch_us = servo_get_us(SERVO_PITCH);
+    stall_reset(&s.stall, s.roll_deg, s.pitch_deg);
 
-	/* Gyro bias calibration (hold platform still during startup) */
-	int32_t sum_gx = 0, sum_gy = 0, sum_gz = 0;
-	uint8_t valid_samples = 0U;
+    led0_off();     // start-up finished
 
-	for (uint8_t i = 0U; i < CAL_SAMPLES; i++) {
-		if (mpu6050_read_raw(&imu)) {
-			sum_gx += imu.gx;
-			sum_gy += imu.gy;
-			sum_gz += imu.gz;
-			valid_samples++;
-		}
-		_delay_ms(20);
-	}
+    // Main control loop every 10ms tick
+    while (1) {
+        // Sleep (idle) until the Timer2 tick, then clear the flag
+        tick_wait();
 
-	float gx_bias = 0.0f, gy_bias = 0.0f, gz_bias = 0.0f;
-	if (valid_samples > 0U) {
-		gx_bias = (float)sum_gx / (float)valid_samples;
-		gy_bias = (float)sum_gy / (float)valid_samples;
-		gz_bias = (float)sum_gz / (float)valid_samples;
-	}
+        // Handle power-down sleep if started on the previous tick
+        if (s.state == CTRL_SLEEP) {
+            go_to_sleep(&s);
+            // Force the next loop pass to run immediately
+            tick_force();
+            continue;
+        }
 
-	float est_x_deg = 0.0f, est_y_deg = 0.0f, est_z_deg = 0.0f;
-	if (mpu6050_read_raw(&imu)) {
-		compute_accel_rp_deg(&imu, &est_x_deg, &est_y_deg);
-	}
+        // Read the MPU-6050 and update complementary filter
+        imu_update(&s);
+        check_imu_fault(&s);
 
-	state = CTRL_IDLE;
-	float integ_a_us = 0.0f;
-	float integ_b_us = 0.0f;
+        // SW0 toggles self-levelling ON / OFF
+        handle_button(&s);
 
-	float rate_x_f = 0.0f, rate_y_f = 0.0f;
-	uint8_t hold_a = 0U, hold_b = 0U;
-	uint16_t tgt_a = servo_a_get_us();
-	uint16_t tgt_b = servo_b_get_us();
+        // Gentle wake-up
+        uint16_t slew_step = next_slew_step(&s);
 
-	uint8_t win_ticks = 0U;
-	uint8_t stall_strikes = 0U;
-	float win_start_x = est_x_deg;
-	float win_start_y = est_y_deg;
+        // Manual direct servo positioning from the dashboard 
+        if (s.state == CTRL_MANUAL) {
+            servo_step_toward(SERVO_ROLL,  s.params.manual_roll_us,  slew_step);
+            servo_step_toward(SERVO_PITCH, s.params.manual_pitch_us, slew_step);
+        }
 
-	uint8_t i2c_fail_streak = 0U;
-	uint16_t settled_ticks = 0U;
+        /* Closed-loop self-levelling. If the sensor could not be read this
+         * tick the step is skipped, so the servos hold their position
+         * instead of reacting to stale data. */
+        if ((s.state == CTRL_ACTIVE) && s.imu_ok) {
+            run_active_control(&s, slew_step);
+        }
 
-	while (1) {
-		while (!tick) { }
-		tick = 0U;
-
-		/* Handle Power-Down Polling Sleep if entered on previous tick */
-		if (state == CTRL_SLEEP) {
-			_delay_ms(5); /* Allow final CTRL_SLEEP telemetry frame to finish shifting out */
-			state = enter_polling_sleep(est_x_deg, est_y_deg, gx_bias, gy_bias,
-			                            &est_x_deg, &est_y_deg, wake_state);
-			hold_a = 0U;
-			hold_b = 0U;
-			integ_a_us = 0.0f;
-			integ_b_us = 0.0f;
-			rate_x_f = 0.0f;
-			rate_y_f = 0.0f;
-			tgt_a = servo_a_get_us();
-			tgt_b = servo_b_get_us();
-			win_ticks = 0U;
-			stall_strikes = 0U;
-			settled_ticks = 0U;
-			wake_ramp_ticks = 100U;   /* 1.0 s gentle soft-start slew ramp */
-			tick = 1U;
-			continue;
-		}
-
-		float gx_dps = 0.0f, gy_dps = 0.0f;
-
-		/* 1. Read MPU-6050 and update complementary filter */
-		uint8_t imu_ok = mpu6050_read_raw(&imu);
-		if (imu_ok) {
-			i2c_fail_streak = 0U;
-			float acc_roll_deg = 0.0f, acc_pitch_deg = 0.0f;
-			compute_accel_rp_deg(&imu, &acc_roll_deg, &acc_pitch_deg);
-
-			gx_dps = ((float)imu.gx - gx_bias) / GYRO_LSB_PER_DPS;
-			gy_dps = ((float)imu.gy - gy_bias) / GYRO_LSB_PER_DPS;
-			float gz_dps = ((float)imu.gz - gz_bias) / GYRO_LSB_PER_DPS;
-
-			rate_x_f += RATE_LP_ALPHA * (gx_dps - rate_x_f);
-			rate_y_f += RATE_LP_ALPHA * (gy_dps - rate_y_f);
-
-			est_x_deg = COMP_ALPHA * (est_x_deg + gx_dps * TICK_DT_S) + (1.0f - COMP_ALPHA) * acc_roll_deg;
-			est_y_deg = COMP_ALPHA * (est_y_deg + gy_dps * TICK_DT_S) + (1.0f - COMP_ALPHA) * acc_pitch_deg;
-			est_z_deg += gz_dps * TICK_DT_S;
-
-			if (est_z_deg > 180.0f)       est_z_deg -= 360.0f;
-			else if (est_z_deg < -180.0f) est_z_deg += 360.0f;
-		} else {
-			if (i2c_fail_streak < 255U) {
-				i2c_fail_streak++;
-			}
-			if (i2c_fail_streak >= 2U) {
-				i2c0_recover_and_reinit_mpu();
-				i2c_fail_streak = 0U;
-			}
-		}
-
-		/* 2. SW0 toggles self-levelling ON / OFF */
-		if (sw0_pressed_event()) {
-			if (state != CTRL_ACTIVE) {
-				wake_ramp_ticks = 100U;
-				state = CTRL_ACTIVE;
-				integ_a_us = 0.0f;
-				integ_b_us = 0.0f;
-				hold_a = 0U;
-				hold_b = 0U;
-				tgt_a = servo_a_get_us();
-				tgt_b = servo_b_get_us();
-				win_ticks = 0U;
-				stall_strikes = 0U;
-				settled_ticks = 0U;
-				win_start_x = est_x_deg;
-				win_start_y = est_y_deg;
-			} else {
-				state = CTRL_STOPPED_USER;
-				cut_servos();
-			}
-		}
-		
-		/* Gentle wakeup: */
-		uint16_t slew_step = MAX_SLEW_STEP_US;
-		if (wake_ramp_ticks > 0U) {
-			/* Linear ramp from 4 us/tick up to MAX_SLEW_STEP_US over 100 ticks (~1.0 s) */
-			uint16_t elapsed = 100U - wake_ramp_ticks;
-			slew_step = (uint16_t)(4U + ((uint32_t)(MAX_SLEW_STEP_US - 4U) * elapsed) / 100U);
-			wake_ramp_ticks--;
-		}
-		
-		/* 3. Manual direct servo positioning from dashboard */
-		if (state == CTRL_MANUAL) {
-			servo_a_step_toward(params.manual_a_us, slew_step);
-			servo_b_step_toward(params.manual_b_us, slew_step);
-		}
-
-		/* 4. Closed-loop X/Y self-levelling control */
-		if (state == CTRL_ACTIVE) {
-			float err_x = est_x_deg - X_TRIM_DEG;
-			float err_y = est_y_deg - Y_TRIM_DEG;
-
-			hold_a = update_hold(hold_a, err_x);
-			hold_b = update_hold(hold_b, err_y);
-
-			if (hold_a && hold_b) {
-				if (settled_ticks < SLEEP_INACTIVITY_TICKS) {
-					settled_ticks++;
-				}
-			} else {
-				settled_ticks = 0U;
-			}
-
-			if (settled_ticks >= SLEEP_INACTIVITY_TICKS) {
-				wake_state = state;
-				state = CTRL_SLEEP;
-				settled_ticks = 0U;
-			}
-
-			if (!hold_a) {
-				tgt_a = axis_ctrl(&integ_a_us, err_x, rate_x_f, SERVO_A_SIGN,
-				                  SERVO_A_MID_SAFE_US, SERVO_A_MIN_SAFE_US, SERVO_A_MAX_SAFE_US);
-			}
-			if (!hold_b) {
-				tgt_b = axis_ctrl(&integ_b_us, err_y, rate_y_f, SERVO_B_SIGN,
-				                  SERVO_B_MID_SAFE_US, SERVO_B_MIN_SAFE_US, SERVO_B_MAX_SAFE_US);
-			}
-
-			servo_a_step_toward(tgt_a, slew_step);
-			servo_b_step_toward(tgt_b, slew_step);
-
-			/* Stall detection */
-			if (win_ticks == 0U) {
-				win_start_x = est_x_deg;
-				win_start_y = est_y_deg;
-			}
-			win_ticks++;
-
-			if (win_ticks >= STALL_WINDOW_TICKS) {
-				float dx = fabsf(est_x_deg - win_start_x);
-				float dy = fabsf(est_y_deg - win_start_y);
-				uint8_t large_err = (fabsf(err_x) > STALL_MIN_ERR_DEG) ||
-				                    (fabsf(err_y) > STALL_MIN_ERR_DEG);
-
-				if (large_err && dx < STALL_MIN_TILT_DEG && dy < STALL_MIN_TILT_DEG) {
-					stall_strikes++;
-					if (stall_strikes >= STALL_TRIPS_REQUIRED) {
-						state = CTRL_STOPPED_STALL;
-						cut_servos();
-					}
-				} else if (stall_strikes > 0U) {
-					stall_strikes--;
-				}
-
-				win_ticks = 0U;
-			}
-		}
-
-		/* 5. Telemetry & incoming UART commands */
-		UART_send_telemetry(
-			(int16_t)(est_x_deg * 100.0f),
-			(int16_t)(est_y_deg * 100.0f),
-			(int16_t)(est_z_deg * 100.0f),
-			servo_a_get_us(),
-			servo_b_get_us(),
-			imu_ok ? (uint8_t)state : 0xFFU,
-			params.op_mode
-		);
-		apply_dashboard_commands(&params, &state, &integ_a_us, &integ_b_us);
-	}
+        // Telemetry, then incoming dashboard commands
+        send_telemetry(&s);
+        apply_dashboard_commands(&s);
+    }
 }

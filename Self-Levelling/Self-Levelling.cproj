@@ -120,13 +120,46 @@
     </ToolchainSettings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="Drivers\config.h">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\CONTROL.c">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\CONTROL.h">
+      <SubType>compile</SubType>
+    </Compile>
     <Compile Include="Drivers\I2C.c">
       <SubType>compile</SubType>
     </Compile>
-    <Compile Include="MotionTest.txt">
+    <Compile Include="Drivers\I2C.h">
       <SubType>compile</SubType>
     </Compile>
-    <Compile Include="ServoTest.c">
+    <Compile Include="Drivers\MPU6050.c">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\MPU6050.h">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\POWER.c">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\POWER.h">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\SERVO.h">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\TICK.c">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="Drivers\TICK.h">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="MotionTest_unused.txt">
+      <SubType>compile</SubType>
+    </Compile>
+    <Compile Include="ServoTest_unused.txt">
       <SubType>compile</SubType>
     </Compile>
     <Compile Include="Drivers\GPIO.c">
